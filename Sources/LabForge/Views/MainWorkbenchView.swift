@@ -22,6 +22,11 @@ struct MainWorkbenchView: View {
                 ToastOverlay(toast: viewModel.toast, dismiss: viewModel.dismissToast)
                     .padding(.top, 16)
             }
+            .sheet(isPresented: $vm.isShutdownSheetPresented) {
+                ShutdownRitualSheet()
+                    .environment(viewModel)
+                    .preferredColorScheme(viewModel.preferredColorScheme)
+            }
         }
         .background(ClaudePalette.canvas)
         .sheet(isPresented: $vm.isReportSheetPresented) {

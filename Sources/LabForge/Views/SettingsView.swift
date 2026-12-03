@@ -18,6 +18,7 @@ struct SettingsView: View {
                 }
                 MenuBarShortcutSoundSection()
                 FocusGuardAndCaptureSection()
+                CalendarWallShutdownSection()
                 LaunchAtLoginSection()
                 DataSection()
                 AboutSection()
@@ -614,6 +615,148 @@ private struct FocusGuardAndCaptureSection: View {
         let count = viewModel.distractionAppBundleIDs.count
         if !viewModel.focusGuardEnabled { return "倒计时专注中切到分心应用时，右上角轻声提醒一次；无需任何系统权限" }
         return count == 0 ? "请在下方勾选需要提醒的应用" : "已选 \(count) 个应用 · 仅在倒计时专注时生效，同一应用 60 秒内只提醒一次"
+    }
+}
+
+// MARK: - Calendar anchors, single-task wall & shutdown ritual
+
+private struct CalendarWallShutdownSection: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        @Bindable var vm = viewModel
+        VStack(alignment: .leading, spacing: 18) {
+            ClaudeCardHeader(title: "日历锚点、单任务隔离与强制关机",
+                             subtitle: "日历只放不可挪动的时间锚点；专注时只看一件事；到点就下班。")
+
+            SettingsRow(icon: "calendar", title: "只读同步 Apple 日历",
+                        detail: "读取今日固定日程，用来计算空档与「刚好推 N 分钟」；绝不修改或上传日历") {
+                Toggle("", isOn: Binding(get: { viewModel.calendarIntegrationEnabled },
+                                         set: { viewModel.setCalendarIntegrationEnabled($0) }))
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            StatusBanner(text: viewModel.calendarStatusText, tone: calendarTone)
+                .padding(.leading, 44)
+            if viewModel.calendarIntegrationEnabled && viewModel.calendarAccessStatus == .authorized {
+                CalendarSelectorList()
+                    .padding(.leading, 44)
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            SettingsRow(icon: "square.dashed", title: "单任务「四堵墙」隔离模式",
+                        detail: "专注进行中只显示当前这一件事，杂念按 \(GlobalHotKeyService.quickCaptureShortcutLabel) 先存起来，可随时暂时展开") {
+                Toggle("", isOn: $vm.singleTaskWallModeEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            SettingsRow(icon: "moon.stars", title: "强制关机时间（收工仪式）",
+                        detail: viewModel.shutdownEnabled
+                            ? "每晚 \(viewModel.shutdownTimeLabel) 温和提醒：顺延未完正事、写下明早第一步，然后安心下班"
+                            : "到点后邀请你用 20 秒完成收工仪式，天大的事明天再说") {
+                Toggle("", isOn: $vm.shutdownEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            HStack(spacing: 12) {
+                Text("关机时间")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.muted)
+                DatePicker("", selection: $vm.shutdownTime, displayedComponents: .hourAndMinute)
+                    .labelsHidden()
+                    .datePickerStyle(.field)
+                    .frame(width: 90)
+                    .disabled(!viewModel.shutdownEnabled)
+                Spacer()
+                Button("立刻体验收工仪式", action: viewModel.openShutdownRitual)
+                    .buttonStyle(ClaudeSecondaryButtonStyle(height: 30, compact: true))
+            }
+            .padding(.leading, 44)
+        }
+        .claudeCard(.canvas)
+    }
+
+    private var calendarTone: StatusBanner.Tone {
+        switch viewModel.calendarAccessStatus {
+        case .authorized where viewModel.calendarIntegrationEnabled: return .ok
+        case .unavailable, .denied, .restricted, .writeOnly, .error: return .warn
+        default: return .neutral
+        }
+    }
+}
+
+private struct CalendarSelectorList: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        let calendars = viewModel.systemCalendars
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(viewModel.data.settings.selectedCalendarIDs.isEmpty
+                     ? "默认全部个人日历（不含订阅与生日）· 勾选后只读取所选日历"
+                     : "已选 \(viewModel.data.settings.selectedCalendarIDs.count) 个日历")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.muted)
+                Spacer()
+                Button {
+                    viewModel.refreshCalendarSync()
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+            }
+            if calendars.isEmpty {
+                Text("没有找到可读取的日历。")
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(calendars.enumerated()), id: \.element.id) { index, info in
+                            if index > 0 { ClaudeDivider(color: ClaudePalette.hairlineSoft) }
+                            row(info)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                }
+                .frame(maxHeight: 180)
+                .fixedSize(horizontal: false, vertical: calendars.count <= 5)
+                .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+                .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+                    .strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+            }
+        }
+    }
+
+    private func row(_ info: CalendarSyncService.SystemCalendarInfo) -> some View {
+        HStack(spacing: 10) {
+            Toggle("", isOn: Binding(get: { viewModel.isCalendarSelected(id: info.id) },
+                                     set: { _ in viewModel.toggleSelectedCalendar(id: info.id) }))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+            Text(info.title)
+                .font(ClaudeTypography.bodySM)
+                .foregroundStyle(ClaudePalette.ink)
+                .lineLimit(1)
+            if !info.sourceTitle.isEmpty {
+                Text(info.sourceTitle)
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if info.isSubscribed {
+                Text("订阅")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+            }
+        }
+        .padding(.vertical, 7)
     }
 }
 

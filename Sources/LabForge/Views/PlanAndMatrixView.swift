@@ -113,6 +113,7 @@ private struct DailyPlanSection: View {
             if viewModel.latestTomorrowFirstStep != nil || !viewModel.carryOverCandidates.isEmpty {
                 CarryOverCard()
             }
+            HardEventsCard()
             CoreFocusCard(onEdit: onEdit)
             if !viewModel.unslottedTodayTasks.isEmpty {
                 UnslottedTodayTasksCard(onEdit: onEdit)
@@ -349,7 +350,10 @@ private struct ReflectionCard: View {
     var body: some View {
         @Bindable var vm = viewModel
         VStack(alignment: .leading, spacing: 14) {
-            ClaudeCardHeader(title: "早晚极简小结", subtitle: "可选，一句话就够；自动保存，明早会再提醒你。")
+            ClaudeCardHeader(title: "早晚极简小结", subtitle: "可选，一句话就够；自动保存，明早会再提醒你。") {
+                Button("今日收工仪式 →", action: viewModel.openShutdownRitual)
+                    .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+            }
             HStack(alignment: .top, spacing: 16) {
                 field("今日一句复盘") {
                     TextField("例如：引物 Tm 偏高，明天换梯度", text: $vm.todayEveningReview)

@@ -12,14 +12,14 @@
 #   7. Optional: install to /Applications (--install)
 #
 # Usage:
-#   ./scripts/build-app.sh [--install] [--skip-tests] [--version 1.2.0] [--build-number 3]
+#   ./scripts/build-app.sh [--install] [--skip-tests] [--version 1.3.0] [--build-number 1]
 #
 
 set -euo pipefail
 
 # --- Defaults ---------------------------------------------------------------
-VERSION="1.2.0"
-BUILD_NUMBER="5"
+VERSION="1.3.0"
+BUILD_NUMBER="2"
 INSTALL=0
 SKIP_TESTS=0
 
@@ -185,6 +185,10 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<PLIST
 	<true/>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>LabForge 仅以只读方式读取您的今日固定日程，用于在日历锚点之间计算可用专注空档，绝不会修改或上传任何日历数据。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>LabForge 仅以只读方式读取您的今日固定日程，用于在日历锚点之间计算可用专注空档，绝不会修改或上传任何日历数据。</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © LabForge. All rights reserved.</string>
 	<key>CFBundleInfoDictionaryVersion</key>

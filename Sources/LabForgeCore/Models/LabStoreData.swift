@@ -18,6 +18,8 @@ public struct LabStoreData: Codable, Sendable, Equatable, Hashable {
     public var dailyReflections: [String: DailyReflection]
     /// v1.2 thoughts captured during focus.
     public var sparkNotes: [SparkNote]
+    /// v1.3 manually entered hard (fixed-time) events. System-calendar events are never persisted.
+    public var manualEvents: [HardEvent] = []
 
     public init(
         schemaVersion: Int = LabStoreData.currentSchemaVersion,
@@ -26,7 +28,8 @@ public struct LabStoreData: Codable, Sendable, Equatable, Hashable {
         settings: LabSettings = LabSettings(),
         tasks: [TaskItem] = [],
         dailyReflections: [String: DailyReflection] = [:],
-        sparkNotes: [SparkNote] = []
+        sparkNotes: [SparkNote] = [],
+        manualEvents: [HardEvent] = []
     ) {
         self.schemaVersion = schemaVersion
         self.sessions = sessions
@@ -35,6 +38,7 @@ public struct LabStoreData: Codable, Sendable, Equatable, Hashable {
         self.tasks = tasks
         self.dailyReflections = dailyReflections
         self.sparkNotes = sparkNotes
+        self.manualEvents = manualEvents
     }
 
     /// The currently running session (newest by `startTime` if, unexpectedly, several exist).
@@ -45,6 +49,7 @@ public struct LabStoreData: Codable, Sendable, Equatable, Hashable {
     enum CodingKeys: String, CodingKey, CaseIterable {
         case schemaVersion, sessions, dailyGoals, settings
         case tasks, dailyReflections, sparkNotes
+        case manualEvents
     }
 
     public init(from decoder: Decoder) throws {
@@ -59,6 +64,8 @@ public struct LabStoreData: Codable, Sendable, Equatable, Hashable {
         self.tasks = decodedTasks.compactMap(\.value)
         let decodedNotes = try c.decodeIfPresent([Lossy<SparkNote>].self, forKey: .sparkNotes) ?? []
         self.sparkNotes = decodedNotes.compactMap(\.value)
+        let decodedEvents = try c.decodeIfPresent([Lossy<HardEvent>].self, forKey: .manualEvents) ?? []
+        self.manualEvents = decodedEvents.compactMap(\.value)
         let reflections = try c.decodeIfPresent([String: Lossy<DailyReflection>].self, forKey: .dailyReflections) ?? [:]
         var repaired: [String: DailyReflection] = [:]
         for (key, entry) in reflections {

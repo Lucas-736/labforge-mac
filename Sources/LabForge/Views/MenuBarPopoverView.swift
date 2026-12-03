@@ -27,6 +27,12 @@ struct MenuBarPopoverView: View {
                 .padding(.bottom, 12)
                 .layoutPriority(1)
 
+            if let insight = viewModel.nextHardEventInsight, !viewModel.isInSingleTaskWallMode {
+                NextHardEventStrip(insight: insight, compact: true)
+                    .padding(.bottom, 12)
+                    .layoutPriority(1)
+            }
+
             if let recovery = viewModel.pendingSleepRecovery, viewModel.isActive {
                 SessionRecoveryBanner(prompt: recovery, compact: true)
                     .padding(.bottom, 12)
@@ -41,6 +47,10 @@ struct MenuBarPopoverView: View {
                     .layoutPriority(1)
             } else if let rest = viewModel.restRemainingSeconds, !viewModel.isActive {
                 restStrip(rest)
+                    .padding(.bottom, 12)
+                    .layoutPriority(1)
+            } else if viewModel.isShutdownDue {
+                ShutdownDueBanner(compact: true)
                     .padding(.bottom, 12)
                     .layoutPriority(1)
             }
@@ -73,6 +83,8 @@ struct MenuBarPopoverView: View {
         .animation(.easeOut(duration: 0.18), value: viewModel.pendingSleepRecovery)
         .animation(.easeOut(duration: 0.18), value: viewModel.autoClosedNotice)
         .animation(.easeOut(duration: 0.18), value: notesExpanded)
+        .animation(.easeOut(duration: 0.18), value: viewModel.isInSingleTaskWallMode)
+        .onAppear { viewModel.refreshNow() }
     }
 
     private var middleSections: some View {
@@ -90,13 +102,17 @@ struct MenuBarPopoverView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            coreTasksSection
+            if viewModel.isInSingleTaskWallMode {
+                SingleTaskWallCard(compact: true)
+            } else {
+                coreTasksSection
 
-            if !viewModel.isActive && viewModel.focusCompletionPrompt == nil {
-                microActionsSection
+                if !viewModel.isActive && viewModel.focusCompletionPrompt == nil {
+                    microActionsSection
+                }
+
+                sparkNotesSection
             }
-
-            sparkNotesSection
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -166,9 +182,12 @@ struct MenuBarPopoverView: View {
                 Button("顺手继续", action: viewModel.continueAfterCountdown)
                     .buttonStyle(ClaudePrimaryButtonStyle(fullWidth: true, height: 32))
                 Button("休息 5m") { viewModel.finishAndStartRest() }
-                    .buttonStyle(ClaudeSecondaryButtonStyle(fullWidth: true, height: 32))
+                    .buttonStyle(ClaudeSecondaryButtonStyle(fullWidth: true, height: 32, compact: true))
+                Button("午睡 20m", action: viewModel.startPowerNap)
+                    .buttonStyle(ClaudeSecondaryButtonStyle(fullWidth: true, height: 32, compact: true))
+                    .help("结束本轮并开始 20 分钟午睡重启，到点温和唤醒")
                 Button("收工") { viewModel.finishFocusSession() }
-                    .buttonStyle(ClaudeSecondaryButtonStyle(fullWidth: true, height: 32))
+                    .buttonStyle(ClaudeSecondaryButtonStyle(fullWidth: true, height: 32, compact: true))
             }
             if prompt.substepID != nil {
                 HStack(spacing: 14) {
@@ -195,14 +214,14 @@ struct MenuBarPopoverView: View {
 
     private func restStrip(_ remaining: TimeInterval) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "cup.and.saucer")
+            Image(systemName: viewModel.isCurrentRestPowerNap ? "moon.zzz" : "cup.and.saucer")
                 .font(.system(size: 13, weight: .regular))
                 .foregroundStyle(ClaudePalette.accentForeground)
-            Text("休息中 · \(LabForgeViewModel.countdownString(remaining))")
+            Text("\(viewModel.isCurrentRestPowerNap ? "午睡重启中" : "休息中") · \(LabForgeViewModel.countdownString(remaining))")
                 .font(ClaudeTypography.number(13, weight: .medium))
                 .foregroundStyle(ClaudePalette.ink)
             Spacer()
-            Button("跳过休息", action: viewModel.skipRest)
+            Button(viewModel.isCurrentRestPowerNap ? "提前醒来" : "跳过休息", action: viewModel.skipRest)
                 .buttonStyle(ClaudeTextButtonStyle())
         }
         .padding(.horizontal, 12)
@@ -217,10 +236,20 @@ struct MenuBarPopoverView: View {
     private var controls: some View {
         @Bindable var vm = viewModel
         if viewModel.isActive {
-            Button { viewModel.finishFocusSession() } label: {
-                Label("结束本次专注", systemImage: "stop.circle")
+            HStack(spacing: 8) {
+                Button { viewModel.finishFocusSession() } label: {
+                    Label("结束本次专注", systemImage: "stop.circle")
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle(fullWidth: true, height: 40))
+
+                if viewModel.focusCompletionPrompt == nil {
+                    Button(action: viewModel.startPowerNap) {
+                        Label("午睡 20m", systemImage: "moon.zzz")
+                    }
+                    .buttonStyle(ClaudeSecondaryButtonStyle(height: 40, compact: true))
+                    .help("收工并开启 20 分钟午睡重启")
+                }
             }
-            .buttonStyle(ClaudeSecondaryButtonStyle(fullWidth: true, height: 40))
         } else {
             VStack(spacing: 8) {
                 FocusModeStrip(selection: $vm.selectedTimerMode, compact: true)
@@ -273,9 +302,27 @@ struct MenuBarPopoverView: View {
 
     private var microActionsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("15m 空档微行动")
-                .font(ClaudeTypography.caption)
-                .foregroundStyle(ClaudePalette.muted)
+            HStack {
+                Text("15m 空档微行动")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.muted)
+                Spacer()
+                if viewModel.restRemainingSeconds == nil {
+                    Button(action: viewModel.startPowerNap) {
+                        Label("午睡 20m", systemImage: "moon.zzz")
+                            .font(ClaudeTypography.caption)
+                            .foregroundStyle(ClaudePalette.body)
+                            .padding(.horizontal, 9)
+                            .frame(height: 22)
+                            .background(Capsule().fill(ClaudePalette.surfaceSoft))
+                            .overlay(Capsule().strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .help("20 分钟午睡重启，到点温和唤醒，不睡过头")
+                }
+            }
             ClaudeFlowLayout(spacing: 6, lineSpacing: 6) {
                 ForEach(viewModel.effectiveGapMicroActions, id: \.self) { action in
                     SuggestionPill(text: action, systemImage: "play.fill", maxWidth: 150) {

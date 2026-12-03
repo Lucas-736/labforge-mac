@@ -131,6 +131,30 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         didSet { maxSessionHours = Self.clamp(maxSessionHours, Self.maxSessionHoursRange) }
     }
 
+    // MARK: v1.3 hard schedule, single-task wall & shutdown ritual
+
+    /// Read fixed events from the system calendar (EventKit) in addition to manual events.
+    public var calendarIntegrationEnabled: Bool = false
+    /// System calendar identifiers to read; trimmed, non-empty and de-duplicated (first occurrence kept).
+    public var selectedCalendarIDs: [String] = [] {
+        didSet {
+            let cleaned = Self.cleanedIDs(selectedCalendarIDs)
+            if cleaned != selectedCalendarIDs { selectedCalendarIDs = cleaned }
+        }
+    }
+    /// During focus, show only the single current task ("四堵墙").
+    public var singleTaskWallModeEnabled: Bool = true
+    /// Offer the evening shutdown ritual at `shutdownHour:shutdownMinute`.
+    public var shutdownEnabled: Bool = false
+    /// 0...23
+    public var shutdownHour: Int = 22 {
+        didSet { shutdownHour = Self.clamp(shutdownHour, 0...23) }
+    }
+    /// 0...59
+    public var shutdownMinute: Int = 30 {
+        didSet { shutdownMinute = Self.clamp(shutdownMinute, 0...59) }
+    }
+
     public init(
         appearanceMode: AppearanceMode = .light,
         dailyTargetHours: Double = LabSettings.defaultDailyTargetHours,
@@ -156,7 +180,13 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         gentleWakePromptEnabled: Bool = true,
         gapMicroActions: [String] = LabSettings.defaultGapMicroActions,
         autoStopUnattendedEnabled: Bool = true,
-        maxSessionHours: Int = 8
+        maxSessionHours: Int = 8,
+        calendarIntegrationEnabled: Bool = false,
+        selectedCalendarIDs: [String] = [],
+        singleTaskWallModeEnabled: Bool = true,
+        shutdownEnabled: Bool = false,
+        shutdownHour: Int = 22,
+        shutdownMinute: Int = 30
     ) {
         self.appearanceMode = appearanceMode
         self.dailyTargetHours = Self.clampTarget(dailyTargetHours)
@@ -183,6 +213,12 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         self.gapMicroActions = gapMicroActions
         self.autoStopUnattendedEnabled = autoStopUnattendedEnabled
         self.maxSessionHours = Self.clamp(maxSessionHours, Self.maxSessionHoursRange)
+        self.calendarIntegrationEnabled = calendarIntegrationEnabled
+        self.selectedCalendarIDs = Self.cleanedIDs(selectedCalendarIDs)
+        self.singleTaskWallModeEnabled = singleTaskWallModeEnabled
+        self.shutdownEnabled = shutdownEnabled
+        self.shutdownHour = Self.clamp(shutdownHour, 0...23)
+        self.shutdownMinute = Self.clamp(shutdownMinute, 0...59)
     }
 
     /// Daily target expressed in seconds.
@@ -218,6 +254,8 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         case weeklyFocusDaysTarget, defaultFocusMinutes, quickCaptureShortcutEnabled, focusGuardEnabled
         case distractionAppBundleIDs, gentleWakePromptEnabled, gapMicroActions
         case autoStopUnattendedEnabled, maxSessionHours
+        case calendarIntegrationEnabled, selectedCalendarIDs, singleTaskWallModeEnabled
+        case shutdownEnabled, shutdownHour, shutdownMinute
     }
 
     public init(from decoder: Decoder) throws {
@@ -251,7 +289,13 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
             gentleWakePromptEnabled: value(Bool.self, .gentleWakePromptEnabled, defaults.gentleWakePromptEnabled),
             gapMicroActions: value([String].self, .gapMicroActions, defaults.gapMicroActions),
             autoStopUnattendedEnabled: value(Bool.self, .autoStopUnattendedEnabled, defaults.autoStopUnattendedEnabled),
-            maxSessionHours: value(Int.self, .maxSessionHours, defaults.maxSessionHours)
+            maxSessionHours: value(Int.self, .maxSessionHours, defaults.maxSessionHours),
+            calendarIntegrationEnabled: value(Bool.self, .calendarIntegrationEnabled, defaults.calendarIntegrationEnabled),
+            selectedCalendarIDs: value([String].self, .selectedCalendarIDs, defaults.selectedCalendarIDs),
+            singleTaskWallModeEnabled: value(Bool.self, .singleTaskWallModeEnabled, defaults.singleTaskWallModeEnabled),
+            shutdownEnabled: value(Bool.self, .shutdownEnabled, defaults.shutdownEnabled),
+            shutdownHour: value(Int.self, .shutdownHour, defaults.shutdownHour),
+            shutdownMinute: value(Int.self, .shutdownMinute, defaults.shutdownMinute)
         )
     }
 
@@ -282,6 +326,12 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         try c.encode(gapMicroActions, forKey: .gapMicroActions)
         try c.encode(autoStopUnattendedEnabled, forKey: .autoStopUnattendedEnabled)
         try c.encode(maxSessionHours, forKey: .maxSessionHours)
+        try c.encode(calendarIntegrationEnabled, forKey: .calendarIntegrationEnabled)
+        try c.encode(selectedCalendarIDs, forKey: .selectedCalendarIDs)
+        try c.encode(singleTaskWallModeEnabled, forKey: .singleTaskWallModeEnabled)
+        try c.encode(shutdownEnabled, forKey: .shutdownEnabled)
+        try c.encode(shutdownHour, forKey: .shutdownHour)
+        try c.encode(shutdownMinute, forKey: .shutdownMinute)
     }
 
     static func clampTarget(_ value: Double) -> Double {
@@ -301,6 +351,13 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
     public var effectiveGapMicroActions: [String] {
         let cleaned = gapMicroActions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         return cleaned.isEmpty ? Self.defaultGapMicroActions : cleaned
+    }
+
+    /// Trimmed, non-empty identifiers with duplicates removed (first occurrence kept).
+    static func cleanedIDs(_ ids: [String]) -> [String] {
+        var seen = Set<String>()
+        return ids.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     static func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Int {

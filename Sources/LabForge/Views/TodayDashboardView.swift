@@ -26,25 +26,43 @@ struct TodayDashboardView: View {
                     FocusCompletionBanner(prompt: prompt)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
+                if viewModel.isShutdownDue {
+                    ShutdownDueBanner()
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                } else if viewModel.isShutdownCompletedToday && !viewModel.isActive {
+                    ShutdownCompletedNote()
+                        .transition(.opacity)
+                }
                 if viewModel.hasEarnedGuiltFreePlay {
                     GuiltFreePlayBanner()
                         .transition(.opacity)
                 }
-                HStack(alignment: .top, spacing: 20) {
+                if viewModel.isInSingleTaskWallMode {
                     HeroCheckInCard()
                         .frame(maxWidth: .infinity)
-                    QuoteCard()
+                    SingleTaskWallCard()
+                } else {
+                    HStack(alignment: .top, spacing: 20) {
+                        HeroCheckInCard()
+                            .frame(maxWidth: .infinity)
+                        QuoteCard()
+                            .frame(width: 300)
+                    }
+                    HStack(alignment: .top, spacing: 20) {
+                        TodayCoreTasksCard()
+                        TodaySparkNotesCard()
+                            .frame(width: 300)
+                    }
+                    HStack(alignment: .top, spacing: 20) {
+                        GoalAndLogCard()
+                        VStack(alignment: .leading, spacing: 20) {
+                            if !viewModel.todayHardEvents.isEmpty {
+                                HardEventsCard(compact: true)
+                            }
+                            TodaySessionsCard()
+                        }
                         .frame(width: 300)
-                }
-                HStack(alignment: .top, spacing: 20) {
-                    TodayCoreTasksCard()
-                    TodaySparkNotesCard()
-                        .frame(width: 300)
-                }
-                HStack(alignment: .top, spacing: 20) {
-                    GoalAndLogCard()
-                    TodaySessionsCard()
-                        .frame(width: 300)
+                    }
                 }
             }
             .padding(.horizontal, 36)
@@ -56,6 +74,8 @@ struct TodayDashboardView: View {
         .animation(.easeOut(duration: 0.2), value: viewModel.autoClosedNotice)
         .animation(.easeOut(duration: 0.2), value: viewModel.focusCompletionPrompt)
         .animation(.easeOut(duration: 0.2), value: viewModel.shouldShowGentleWakePrompt)
+        .animation(.easeOut(duration: 0.2), value: viewModel.isShutdownDue)
+        .animation(.easeOut(duration: 0.2), value: viewModel.isInSingleTaskWallMode)
         .sheet(isPresented: $isEditingProfile) {
             QuickProfileEditorSheet(researcherName: $vm.researcherName, labName: $vm.labName,
                                     researchFocus: $vm.researchFocus)
@@ -124,6 +144,10 @@ private struct HeroCheckInCard: View {
                         .foregroundStyle(ClaudePalette.muted)
                 }
 
+                if let insight = viewModel.nextHardEventInsight, !viewModel.isInSingleTaskWallMode {
+                    NextHardEventStrip(insight: insight)
+                }
+
                 if !viewModel.isActive {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("专注起步时长")
@@ -152,10 +176,31 @@ private struct HeroCheckInCard: View {
                     .buttonStyle(ClaudePrimaryButtonStyle(fullWidth: true, height: 48))
                     .keyboardShortcut(.return, modifiers: [.command])
 
-                    Text(shortcutHint)
-                        .font(ClaudeTypography.number(11))
-                        .foregroundStyle(ClaudePalette.mutedSoft)
-                        .frame(maxWidth: .infinity)
+                    HStack(spacing: 10) {
+                        Text(shortcutHint)
+                            .font(ClaudeTypography.number(11))
+                            .foregroundStyle(ClaudePalette.mutedSoft)
+                        if viewModel.isActive && viewModel.focusCompletionPrompt == nil {
+                            Text("·").foregroundStyle(ClaudePalette.mutedSoft)
+                            Button(action: viewModel.startPowerNap) {
+                                Label("收工午睡 20m", systemImage: "moon.zzz")
+                            }
+                            .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+                            .help("结束本次专注并开启 20 分钟午睡重启")
+                        } else if !viewModel.isActive && viewModel.restRemainingSeconds == nil {
+                            Text("·").foregroundStyle(ClaudePalette.mutedSoft)
+                            Button(action: viewModel.startPowerNap) {
+                                Label("午睡 20m", systemImage: "moon.zzz")
+                            }
+                            .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+                            .help("20 分钟午睡重启，到点温和唤醒，不睡过头")
+                        } else if !viewModel.isActive, viewModel.restRemainingSeconds != nil {
+                            Text("·").foregroundStyle(ClaudePalette.mutedSoft)
+                            Button(viewModel.isCurrentRestPowerNap ? "提前醒来" : "跳过休息", action: viewModel.skipRest)
+                                .buttonStyle(ClaudeTextButtonStyle())
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
                 }
 
                 HStack(spacing: 24) {
@@ -211,7 +256,7 @@ private struct HeroCheckInCard: View {
             return "专注倒计时 · \(viewModel.activePlannedMinutes ?? 15) 分钟"
         }
         if viewModel.isActive { return viewModel.focusCompletionPrompt != nil ? "已到点 · 计时继续" : "专注进行中" }
-        if viewModel.restRemainingSeconds != nil { return "休息中" }
+        if viewModel.restRemainingSeconds != nil { return viewModel.isCurrentRestPowerNap ? "午睡重启中 · 到点温和唤醒" : "休息中" }
         return viewModel.todaySessions.isEmpty ? "今天还没开始 · 随时都好" : "今日已收工"
     }
 
@@ -225,7 +270,9 @@ private struct HeroCheckInCard: View {
         let today = DurationFormatter.humanReadable(viewModel.todayTotalSeconds)
         if viewModel.activeRemainingSeconds != nil { return "剩余时间 · 今日累计 \(today)" }
         if viewModel.isActive { return "本次专注 · 今日累计 \(today)" }
-        if viewModel.restRemainingSeconds != nil { return "休息剩余 · 今日累计 \(today)" }
+        if viewModel.restRemainingSeconds != nil {
+            return "\(viewModel.isCurrentRestPowerNap ? "午睡剩余" : "休息剩余") · 今日累计 \(today)"
+        }
         return "今日累计时长"
     }
 
@@ -533,8 +580,8 @@ private struct FocusCompletionBanner: View {
                     .font(ClaudeTypography.serif(18))
                     .tracking(-0.3)
                     .foregroundStyle(ClaudePalette.ink)
-                Text(FocusCompletionCopy.subject(prompt).map { "\($0) · 计时仍在继续，不丢一秒。状态正好就顺手继续，累了就休息 5 分钟。" }
-                     ?? "计时仍在继续，不丢一秒。状态正好就顺手继续，累了就休息 5 分钟。")
+                Text(FocusCompletionCopy.subject(prompt).map { "\($0) · 计时仍在继续，不丢一秒。状态正好就顺手继续，累了就休息 5 分钟，犯困就午睡 20 分钟。" }
+                     ?? "计时仍在继续，不丢一秒。状态正好就顺手继续，累了就休息 5 分钟，犯困就午睡 20 分钟。")
                     .font(ClaudeTypography.bodySM)
                     .foregroundStyle(ClaudePalette.body)
                     .fixedSize(horizontal: false, vertical: true)
@@ -543,6 +590,9 @@ private struct FocusCompletionBanner: View {
                         .buttonStyle(ClaudePrimaryButtonStyle(height: 32))
                     Button("休息 5m") { viewModel.finishAndStartRest() }
                         .buttonStyle(ClaudeSecondaryButtonStyle(height: 32, compact: true))
+                    Button("午睡 20m", action: viewModel.startPowerNap)
+                        .buttonStyle(ClaudeSecondaryButtonStyle(height: 32, compact: true))
+                        .help("结束本轮并开始 20 分钟午睡重启，到点温和唤醒")
                     Button("收工") { viewModel.finishFocusSession() }
                         .buttonStyle(ClaudeSecondaryButtonStyle(height: 32, compact: true))
                     if prompt.substepID != nil {

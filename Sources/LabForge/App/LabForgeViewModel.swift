@@ -140,6 +140,20 @@ final class LabForgeViewModel {
     /// UI-level preference: start "自由" (open-ended) by default instead of `defaultFocusMinutes`.
     private(set) var defaultFocusOpenEnded = false
 
+    // MARK: v1.3 hard schedule, single-task wall, power nap & shutdown ritual
+
+    private(set) var calendarAccessStatus: CalendarSyncService.AccessStatus = .notDetermined
+    private(set) var systemCalendars: [CalendarSyncService.SystemCalendarInfo] = []
+    /// Today's read-only system calendar events (never persisted).
+    private(set) var systemTodayEvents: [HardEvent] = []
+    /// "暂时展开其他事项" while the single-task wall is on (ephemeral, reset on each new focus).
+    var isWallModeTemporarilyExpanded = false
+    /// The running break is a 20-minute Power Nap.
+    private(set) var isCurrentRestPowerNap = false
+    /// Day key of the last completed / skipped shutdown ritual (mirrored to `UserDefaults`).
+    private(set) var completedShutdownDateKey: String?
+    var isShutdownSheetPresented = false
+
     // MARK: Non-observed internals
 
     @ObservationIgnored let store: LabPersistenceStore
@@ -162,6 +176,8 @@ final class LabForgeViewModel {
     /// The user chose "保留全部计时" for this session's overnight / cap prompt on this day.
     @ObservationIgnored private var dismissedOvernightOrCapKey: (sessionID: UUID, dayKey: String)?
     @ObservationIgnored private var tickTask: Task<Void, Never>?
+    /// Low-power 1-minute clock tick while idle, only when shutdown time or today's hard events need freshness.
+    @ObservationIgnored private var idleClockTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var pendingSaveTask: Task<Void, Never>?
     @ObservationIgnored private var observerTokens: [(NotificationCenter, NSObjectProtocol)] = []
@@ -170,6 +186,10 @@ final class LabForgeViewModel {
     @ObservationIgnored private var writesBlocked = false
     @ObservationIgnored private var reminderTask: Task<Void, Never>?
     @ObservationIgnored private var notificationStatusTask: Task<Void, Never>?
+    @ObservationIgnored private let calendarService = CalendarSyncService()
+    @ObservationIgnored private var calendarRequestTask: Task<Void, Never>?
+    @ObservationIgnored private var isObservingCalendarChanges = false
+    @ObservationIgnored private var shutdownReminderTask: Task<Void, Never>?
 
     var calendar: Calendar { .current }
 
@@ -206,6 +226,7 @@ final class LabForgeViewModel {
         self.selectedTimerMode = openEnded ? .openEnded : data.settings.defaultFocusMode
         self.dismissedWakePromptDayKey = defaults.string(forKey: Self.dismissedWakeKey)
         self.dismissedFirstStepDateKey = defaults.string(forKey: Self.dismissedFirstStepKey)
+        self.completedShutdownDateKey = defaults.string(forKey: Self.completedShutdownKey)
         self.lastActive = Self.loadLastActive(defaults)
 
         applyAppKitAppearance()
@@ -223,9 +244,17 @@ final class LabForgeViewModel {
         isShutDown = true
         tickTask?.cancel()
         tickTask = nil
+        idleClockTask?.cancel()
+        idleClockTask = nil
         toastTask?.cancel()
         reminderTask?.cancel()
         notificationStatusTask?.cancel()
+        calendarRequestTask?.cancel()
+        calendarRequestTask = nil
+        shutdownReminderTask?.cancel()
+        shutdownReminderTask = nil
+        calendarService.shutdown()
+        isObservingCalendarChanges = false
         hotKeyService.shutdown()
         isGlobalShortcutRegistered = false
         isQuickCaptureShortcutRegistered = false
@@ -247,6 +276,8 @@ final class LabForgeViewModel {
         guard !isShutDown else { return }
         // Align ticks to whole seconds of the running session (countdowns end on those too) or the break.
         if let anchor = data.activeSession?.startTime ?? restEnd {
+            idleClockTask?.cancel()
+            idleClockTask = nil
             guard tickTask == nil else { return }
             tickTask = Task { [weak self] in
                 while !Task.isCancelled {
@@ -262,6 +293,42 @@ final class LabForgeViewModel {
             tickTask?.cancel()
             tickTask = nil
             refreshNow()
+            updateIdleClock()
+        }
+    }
+
+    /// Runs a low-power minute-aligned tick while idle if shutdown time or today's hard events
+    /// are active, so `isShutdownDue` and next-event countdowns stay fresh without a 1-second loop.
+    func updateIdleClock() {
+        guard !isShutDown else { return }
+        let needsIdleTick = data.activeSession == nil && restEnd == nil && (
+            (data.settings.shutdownEnabled && !isShutdownCompletedToday)
+                || !todayHardEvents.isEmpty
+        )
+        guard needsIdleTick else {
+            idleClockTask?.cancel()
+            idleClockTask = nil
+            return
+        }
+        guard idleClockTask == nil else { return }
+        idleClockTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let nowSec = Date().timeIntervalSinceReferenceDate
+                let rem = nowSec.truncatingRemainder(dividingBy: 60)
+                let wait = 60 - (rem >= 0 ? rem : rem + 60)
+                let millis = max(250, Int((wait.isFinite && wait > 0 ? wait : 60) * 1000) + 50)
+                try? await Task.sleep(for: .milliseconds(millis))
+                guard !Task.isCancelled, let self else { return }
+                self.refreshNow()
+                let stillNeeded = self.data.activeSession == nil && self.restEnd == nil && (
+                    (self.data.settings.shutdownEnabled && !self.isShutdownCompletedToday)
+                        || !self.todayHardEvents.isEmpty
+                )
+                if !stillNeeded {
+                    self.idleClockTask = nil
+                    return
+                }
+            }
         }
     }
 
@@ -297,9 +364,14 @@ final class LabForgeViewModel {
             }
         }
         if let restEnd, date >= restEnd {
+            let wasNap = isCurrentRestPowerNap
             self.restEnd = nil
+            isCurrentRestPowerNap = false
             playChime()
-            show("休息结束。准备好了就再来 15 分钟，不急。", .info)
+            let service = notificationService
+            Task { await service.postRestCompletedNotification(isPowerNap: wasNap) }
+            show(wasNap ? "20 分钟午睡结束，大脑已重启。喝口水伸个懒腰，准备好了再开下一轮。"
+                        : "休息结束。准备好了就再来 15 分钟，不急。", .info)
             restartTicker()
         }
     }
@@ -330,6 +402,7 @@ final class LabForgeViewModel {
         if key != lastDayKey {
             lastDayKey = key
             currentQuote = QuoteLibrary.dailyQuote(for: date, calendar: calendar)
+            refreshCalendarSync()
         }
     }
 
@@ -377,6 +450,7 @@ final class LabForgeViewModel {
                 guard let self, !self.isShutDown else { return }
                 self.restartTicker()
                 self.refreshServiceStatuses()
+                self.refreshCalendarSync()
             }
         }))
         for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange] {
@@ -500,6 +574,7 @@ final class LabForgeViewModel {
         }
         if !isActive, let rest = restRemainingSeconds {
             let text = Self.countdownString(rest)
+            if isCurrentRestPowerNap { return "午睡 \(text)" }
             return full ? "休息 \(text)" : text
         }
         if isActive { return full ? "🔥\(streakCount) · \(duration)" : duration }
@@ -517,7 +592,9 @@ final class LabForgeViewModel {
     var menuBarAccessibilityLabel: String {
         let duration = DurationFormatter.humanReadable(todayTotalSeconds)
         if let remaining = activeRemainingSeconds { return "LabForge 专注倒计时，剩余 \(DurationFormatter.humanReadable(remaining))" }
-        if !isActive, let rest = restRemainingSeconds { return "LabForge 休息中，剩余 \(DurationFormatter.humanReadable(rest))" }
+        if !isActive, let rest = restRemainingSeconds {
+            return "LabForge \(isCurrentRestPowerNap ? "午睡重启中" : "休息中")，剩余 \(DurationFormatter.humanReadable(rest))"
+        }
         if isActive { return "LabForge 实验进行中，今日 \(duration)" }
         if hasEarnedGuiltFreePlay { return "LabForge 今日正事已完成，累计 \(duration)" }
         if !todaySessions.isEmpty { return "LabForge 今日已打卡，累计 \(duration)" }
@@ -536,7 +613,10 @@ final class LabForgeViewModel {
             if activePlannedMinutes != nil { return "顺手继续中 · 自 \(Self.timeString(active.startTime)) 起专注，状态正好就别停。" }
             return "自 \(Self.timeString(active.startTime)) 起专注，时间正在安静地累积。"
         }
-        if restEnd != nil { return "休息一下：起身喝口水、看看远处，大脑正在后台整理。" }
+        if restEnd != nil {
+            return isCurrentRestPowerNap ? "午睡重启中：闭眼放空 20 分钟，到点温和唤醒，不睡过头。"
+                                         : "休息一下：起身喝口水、看看远处，大脑正在后台整理。"
+        }
         if hasEarnedGuiltFreePlay { return "今日正事已赢 · 剩下的时间安心去玩，零负罪感。" }
         if todaySessions.isEmpty {
             return "不用和早起的人比，状态来了就是好时候。先专注 15 分钟热热身。"
@@ -675,6 +755,8 @@ final class LabForgeViewModel {
         activeCountdownEnd = countdownEnd
         focusCompletionPrompt = nil
         restEnd = nil
+        isCurrentRestPowerNap = false
+        isWallModeTemporarilyExpanded = false
         restartTicker()
         syncFocusGuard()
         playChime()
@@ -706,17 +788,40 @@ final class LabForgeViewModel {
         show("顺手继续，状态正好就别停。", .info)
     }
 
-    /// Ends the session (optionally completing its task or just the active substep) and starts a 5-minute break.
-    func finishAndStartRest(completeActiveTask: Bool = false, completeActiveSubstep: Bool = false) {
-        let restMessage = "收工，休息 5 分钟。起身喝口水、看看远处。"
+    /// Ends the session (optionally completing its task or just the active substep) and starts a break
+    /// (5 minutes by default, or a Power Nap clamped to `1...20` minutes).
+    func finishAndStartRest(completeActiveTask: Bool = false, completeActiveSubstep: Bool = false,
+                            minutes: Int = 5, isPowerNap: Bool = false) {
+        let resolved = isPowerNap ? min(max(minutes, 1), Self.powerNapMinutes) : min(max(minutes, 1), 60)
+        let restMessage = isPowerNap ? Self.powerNapStartMessage : "收工，休息 \(resolved) 分钟。起身喝口水、看看远处。"
+        let suffix = isPowerNap ? "先午睡 \(resolved) 分钟，醒来再推下一轮。" : "休息 \(resolved) 分钟再推下一轮。"
         guard finishFocusSession(completeActiveTask: completeActiveTask, completeActiveSubstep: completeActiveSubstep,
-                                 feedback: nil, roundToastSuffix: "休息 5 分钟再推下一轮。") else { return }
-        restEnd = Date().addingTimeInterval(5 * 60)
+                                 feedback: nil, roundToastSuffix: suffix) else { return }
+        restEnd = Date().addingTimeInterval(TimeInterval(resolved) * 60)
+        isCurrentRestPowerNap = isPowerNap
         restartTicker()
         playChime()
         celebration = CelebrationTrigger(kind: .checkOut)
         // A finished round shows its own "next round" toast; everything else gets the rest reminder.
         if !completeActiveSubstep { show(restMessage, .success) }
+    }
+
+    static let powerNapMinutes = 20
+    static let powerNapStartMessage = "20 分钟午睡重启开始，到点温和唤醒，不睡过头。"
+
+    /// Starts a 20-minute Power Nap now (closing a running session first).
+    func startPowerNap() {
+        guard !isShutDown else { return }
+        if isActive {
+            finishAndStartRest(minutes: Self.powerNapMinutes, isPowerNap: true)
+            return
+        }
+        focusCompletionPrompt = nil
+        restEnd = Date().addingTimeInterval(TimeInterval(Self.powerNapMinutes) * 60)
+        isCurrentRestPowerNap = true
+        restartTicker()
+        playChime()
+        show(Self.powerNapStartMessage, .success)
     }
 
     /// Ends the session (optionally completing its task or just the active substep) and dismisses the prompt.
@@ -728,6 +833,7 @@ final class LabForgeViewModel {
     func skipRest() {
         guard restEnd != nil else { return }
         restEnd = nil
+        isCurrentRestPowerNap = false
         restartTicker()
     }
 
@@ -779,6 +885,7 @@ final class LabForgeViewModel {
         activeFocusTaskID = nil
         activeFocusSubstepID = nil
         focusCompletionPrompt = nil
+        isWallModeTemporarilyExpanded = false
         syncFocusGuard()
     }
 
@@ -1076,6 +1183,8 @@ final class LabForgeViewModel {
         if !writesBlocked { syncReminder(showFeedback: false) }
         syncGlobalShortcut(showFeedback: false)
         syncQuickCaptureShortcut(showFeedback: false)
+        refreshCalendarSync()
+        if !writesBlocked { syncShutdownReminder(showFeedback: false) }
     }
 
     // MARK: Dock icon (menu-bar-only mode)
@@ -1700,7 +1809,8 @@ final class LabForgeViewModel {
 
         let alert = NSAlert()
         alert.messageText = "如何导入这份备份？"
-        var details = "备份包含 \(imported.sessions.count) 条打卡记录、\(imported.tasks.count) 条事项、\(imported.sparkNotes.count) 条闪念便条。"
+        var details = "备份包含 \(imported.sessions.count) 条打卡记录、\(imported.tasks.count) 条事项、\(imported.sparkNotes.count) 条闪念便条"
+        details += imported.manualEvents.isEmpty ? "。" : "、\(imported.manualEvents.count) 条手动硬日程。"
         if backup.skippedEntries > 0 {
             details += "\n注意：备份中有 \(backup.skippedEntries) 条格式异常的条目已被跳过。"
         }
@@ -1746,11 +1856,180 @@ final class LabForgeViewModel {
             syncQuickCaptureShortcut(showFeedback: false)
             syncFocusGuard()
             refreshServiceStatuses()
+            refreshCalendarSync()
+            syncShutdownReminder(showFeedback: false)
             let summary = "已用备份覆盖，共 \(data.sessions.count) 条记录。"
             show(dockPolicyApplied ? summary : summary + " macOS 未能切换程序坞图标。", dockPolicyApplied ? .success : .error)
         } else {
             show("合并完成：新增 \(max(0, data.sessions.count - before)) 条，共 \(data.sessions.count) 条记录。", .success)
         }
+    }
+
+    // MARK: v1.3 Apple Calendar (read-only) sync
+
+    /// Re-reads the calendar authorization, today's system events and the calendar list.
+    /// Starts observing calendar database changes while enabled & authorized; stops otherwise.
+    func refreshCalendarSync() {
+        guard !isShutDown else { return }
+        let status = calendarService.currentStatus()
+        if calendarAccessStatus != status { calendarAccessStatus = status }
+        guard data.settings.calendarIntegrationEnabled, status == .authorized else {
+            if !systemTodayEvents.isEmpty { systemTodayEvents = [] }
+            if status != .authorized, !systemCalendars.isEmpty { systemCalendars = [] }
+            calendarService.stopObservingChanges()
+            isObservingCalendarChanges = false
+            return
+        }
+        let calendars = calendarService.fetchCalendars()
+        if calendars != systemCalendars { systemCalendars = calendars }
+        let ids = data.settings.selectedCalendarIDs
+        let events = calendarService.fetchEvents(for: now, calendarIDs: ids.isEmpty ? nil : Set(ids), calendar: calendar)
+            .map { e in
+                HardEvent(id: e.id, title: e.title, startTime: e.startTime, endTime: e.endTime, isAllDay: e.isAllDay,
+                          location: e.location, calendarTitle: e.calendarTitle, source: .systemCalendar)
+            }
+        if events != systemTodayEvents { systemTodayEvents = events }
+        if !isObservingCalendarChanges {
+            calendarService.startObservingChanges { [weak self] in
+                guard let self, !self.isShutDown else { return }
+                self.refreshNow()
+                self.refreshCalendarSync()
+            }
+            isObservingCalendarChanges = true
+        }
+        updateIdleClock()
+    }
+
+    /// Saves the toggle; enabling requests read access and reverts the toggle when it is not granted.
+    func setCalendarIntegrationEnabled(_ enabled: Bool) {
+        guard !isShutDown, updateSettings({ $0.calendarIntegrationEnabled = enabled }) else { return }
+        calendarRequestTask?.cancel()
+        calendarRequestTask = nil
+        guard enabled else {
+            refreshCalendarSync()
+            show("已断开 Apple 日历同步，手动硬日程仍会保留。", .info)
+            return
+        }
+        calendarRequestTask = Task { [weak self] in
+            guard let self else { return }
+            let status = await self.calendarService.requestReadAccess()
+            guard !Task.isCancelled, !self.isShutDown else { return }
+            self.calendarRequestTask = nil
+            self.calendarAccessStatus = status
+            guard self.data.settings.calendarIntegrationEnabled else { return }
+            if status == .authorized {
+                self.refreshCalendarSync()
+                let count = self.systemTodayEvents.count
+                self.show(count > 0 ? "已只读连接 Apple 日历 · 今日 \(count) 个固定日程。" : "已只读连接 Apple 日历 · 今天暂无固定日程。",
+                          .success)
+            } else {
+                self.updateSettings { $0.calendarIntegrationEnabled = false }
+                self.refreshCalendarSync()
+                self.show(CalendarSyncService.description(for: status, enabled: true,
+                                                          calendarCount: self.data.settings.selectedCalendarIDs.count),
+                          status == .unavailable ? .info : .error)
+            }
+        }
+    }
+
+    // MARK: v1.3 Shutdown ritual (reminder & completion)
+
+    /// (Re)schedules or cancels the evening shutdown notification. The in-app banner works regardless
+    /// of notification permission, so the setting is never reverted here.
+    func syncShutdownReminder(showFeedback: Bool) {
+        guard !isShutDown else { return }
+        let settings = data.settings
+        let previous = shutdownReminderTask
+        previous?.cancel()
+        shutdownReminderTask = Task { [weak self] in
+            await previous?.value
+            guard !Task.isCancelled, let self else { return }
+            let time = String(format: "%02d:%02d", settings.shutdownHour, settings.shutdownMinute)
+            guard settings.shutdownEnabled else {
+                self.notificationService.cancelShutdownReminder()
+                self.shutdownReminderTask = nil
+                if showFeedback { self.show("已关闭强制关机时间。", .info) }
+                return
+            }
+            let status = await self.notificationService.scheduleShutdownReminder(
+                hour: settings.shutdownHour, minute: settings.shutdownMinute)
+            guard !Task.isCancelled else { return }
+            self.shutdownReminderTask = nil
+            guard showFeedback else { return }
+            if status == .authorized(scheduled: true) {
+                self.show("已开启每晚 \(time) 强制关机提醒。到点就收工，天大的事明天再说。", .success)
+            } else {
+                self.show("已开启每晚 \(time) 收工仪式；系统通知暂不可用，到点会在 LabForge 内温和提醒。", .info)
+            }
+        }
+    }
+
+    /// Records today's ritual as done (or skipped) so the banner stays quiet until tomorrow.
+    func markShutdownCompletedToday() {
+        let key = todayKey
+        completedShutdownDateKey = key
+        UserDefaults.standard.set(key, forKey: Self.completedShutdownKey)
+        updateIdleClock()
+    }
+
+    /// 「正式关机下班」: atomically ends the running session (if requested), updates tomorrow's first step
+    /// (including clearing it when emptied), and defers today's unfinished core tasks without demoting
+    /// tasks already pinned for tomorrow.
+    func completeShutdownRitual(deferUnfinishedTasks: Bool, endRunningSession: Bool, tomorrowFirstStep: String) {
+        guard !isShutDown else { return }
+        refreshNow()
+        let key = todayKey
+        let tomorrowKey = CalendarGapEngine.nextCalendarDayKey(after: now, calendar: calendar)
+        let step = tomorrowFirstStep.trimmingCharacters(in: .whitespacesAndNewlines)
+        let date = Date()
+        let closedCategory = endRunningSession ? data.activeSession?.category : nil
+
+        let saved = commitPlanning { d in
+            if endRunningSession, let active = d.activeSession,
+               let idx = d.sessions.firstIndex(where: { $0.id == active.id }) {
+                d.sessions[idx].endTime = max(date, active.startTime)
+                d.sessions[idx].plannedCountdownEnd = nil
+                d.sessions[idx].updatedAt = date
+            }
+            if !step.isEmpty || d.dailyReflections[key] != nil {
+                var r = d.dailyReflections[key] ?? DailyReflection(dateKey: key)
+                r.tomorrowFirstStep = step
+                r.dateKey = key
+                r.updatedAt = date
+                d.dailyReflections[key] = r
+            }
+            if deferUnfinishedTasks {
+                var freeSlots = max(0, TaskPlanningEngine.maxDailyFocusTasks
+                    - TaskPlanningEngine.dailyFocusTasks(in: d.tasks, forDateKey: tomorrowKey).count)
+                let unfinishedIDs = TaskPlanningEngine.dailyFocusTasks(in: d.tasks, forDateKey: key)
+                    .filter { !$0.isCompleted }
+                    .map(\.id)
+                for taskID in unfinishedIDs {
+                    guard let i = d.tasks.firstIndex(where: { $0.id == taskID }) else { continue }
+                    d.tasks[i].plannedDateKey = tomorrowKey
+                    if freeSlots > 0 {
+                        d.tasks[i].isDailyFocus = true
+                        freeSlots -= 1
+                    } else {
+                        // Preserve tomorrow's already-pinned core tasks; deferred extras stay planned for tomorrow.
+                        d.tasks[i].isDailyFocus = false
+                    }
+                    d.tasks[i].updatedAt = date
+                }
+            }
+        }
+        guard saved else { return }
+        if let closedCategory {
+            nextCategory = closedCategory
+            clearFocusState()
+        }
+        markShutdownCompletedToday()
+        restEnd = nil
+        isCurrentRestPowerNap = false
+        restartTicker()
+        isShutdownSheetPresented = false
+        playChime()
+        show("今日正式关机下班！天大的事明天再说，安心去放松和睡觉。", .success)
     }
 
     // MARK: Report card
@@ -1926,6 +2205,7 @@ final class LabForgeViewModel {
     static let defaultOpenEndedKey = "LabForge.defaultFocusOpenEnded"
     static let dismissedWakeKey = "LabForge.dismissedWakePromptDayKey"
     static let dismissedFirstStepKey = "LabForge.dismissedFirstStepDateKey"
+    static let completedShutdownKey = "LabForge.completedShutdownDateKey"
 
     func dismissGentleWakePrompt() {
         dismissedWakePromptDayKey = todayKey

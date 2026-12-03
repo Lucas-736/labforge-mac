@@ -89,7 +89,7 @@ public struct LabPersistenceStore: Sendable {
     }
 
     /// Like `decodeImportedJSON`, also reporting how many malformed elements inside `tasks`,
-    /// `sparkNotes`, or `dailyReflections` were skipped.
+    /// `sparkNotes`, `dailyReflections`, or `manualEvents` were skipped.
     public func decodeImportedJSONWithReport(_ rawData: Data) throws -> ImportedBackup {
         let rawDecoded = try decode(rawData)
         let data = try validatedData(from: rawDecoded)
@@ -102,9 +102,11 @@ public struct LabPersistenceStore: Sendable {
         let rawTaskCount = (rawObject?["tasks"] as? [Any])?.count ?? 0
         let rawNoteCount = (rawObject?["sparkNotes"] as? [Any])?.count ?? 0
         let rawReflectionCount = (rawObject?["dailyReflections"] as? [String: Any])?.count ?? 0
+        let rawEventCount = (rawObject?["manualEvents"] as? [Any])?.count ?? 0
         let skipped = max(0, rawTaskCount - rawDecoded.tasks.count)
             + max(0, rawNoteCount - rawDecoded.sparkNotes.count)
             + max(0, rawReflectionCount - rawDecoded.dailyReflections.count)
+            + max(0, rawEventCount - rawDecoded.manualEvents.count)
         return ImportedBackup(data: data, skippedEntries: skipped)
     }
 
@@ -128,6 +130,9 @@ public struct LabPersistenceStore: Sendable {
     /// merge by `dateKey` (newer `updatedAt` wins, ties keep existing); spark notes merge by `id`
     /// (a resolved note beats an unresolved one, otherwise newer `createdAt` wins, ties keep existing).
     /// Tasks are sorted by `createdAt`, spark notes by `createdAt`.
+    ///
+    /// v1.3 manual events merge by `id` (imported replaces existing), keeping only `.manual` entries,
+    /// sorted by `(startTime, endTime, id)`.
     public func merge(imported: LabStoreData, into existing: LabStoreData) -> LabStoreData {
         var byID: [UUID: LabSession] = [:]
         for s in existing.sessions { byID[s.id] = s }
@@ -167,7 +172,8 @@ public struct LabPersistenceStore: Sendable {
                                   dailyGoals: goals, settings: existing.settings,
                                   tasks: Self.sortedTasks(Array(tasksByID.values)),
                                   dailyReflections: reflections,
-                                  sparkNotes: Self.sortedNotes(Array(notesByID.values)))
+                                  sparkNotes: Self.sortedNotes(Array(notesByID.values)),
+                                  manualEvents: Self.mergedManualEvents(existing.manualEvents, imported.manualEvents))
         return Self.enforceDailyFocusCap(Self.normalizeActiveSessions(merged))
     }
 
@@ -196,6 +202,9 @@ public struct LabPersistenceStore: Sendable {
     /// Collapses duplicate task IDs (newest `updatedAt` kept) and spark note IDs (resolved, then newest
     /// `createdAt` kept) and aligns each reflection's `dateKey` with its dictionary key. Original order
     /// is preserved (first occurrence position) when there are no duplicates.
+    ///
+    /// Manual events are deduplicated by `id` (last occurrence wins), restricted to `.manual`
+    /// entries, and sorted by `(startTime, endTime, id)`.
     public static func deduplicatePlanning(_ data: LabStoreData) -> LabStoreData {
         var out = data
         var taskIndex: [UUID: Int] = [:]
@@ -227,7 +236,15 @@ public struct LabPersistenceStore: Sendable {
             copy.dateKey = key
             out.dailyReflections[key] = copy
         }
+        out.manualEvents = mergedManualEvents(data.manualEvents, [])
         return out
+    }
+
+    /// Union by `id` (later entries replace earlier ones), `.manual` only, sorted by `(startTime, endTime, id)`.
+    static func mergedManualEvents(_ existing: [HardEvent], _ imported: [HardEvent]) -> [HardEvent] {
+        var byID: [String: HardEvent] = [:]
+        for e in existing + imported where e.source == .manual { byID[e.id] = e }
+        return byID.values.sorted { ($0.startTime, $0.endTime, $0.id) < ($1.startTime, $1.endTime, $1.id) }
     }
 
     /// Ensures no calendar day has more than `TaskPlanningEngine.maxDailyFocusTasks` (3) core tasks.

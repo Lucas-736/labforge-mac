@@ -45,6 +45,11 @@ public enum QuoteLibrary: Sendable {
         q("lf-enough", "专注够了就停下，留一点余力给明天的自己。", "LabForge", "节奏"),
         q("lf-anxiety", "焦虑来自想做完所有事；平静来自只做好眼前这一件。", "LabForge", "平静"),
         q("lf-first-step", "睡前写下明天第一件小事，醒来就不必和拖延谈判。", "LabForge", "起步"),
+        q("lf-attention", "要管理的是注意力，不是把每一分钟都塞满。", "LabForge", "专注"),
+        q("lf-buffer", "日程表上留白的五分钟，是给下一件事的缓冲，不是浪费。", "LabForge", "节奏"),
+        q("lf-four-walls", "给眼前这件事砌起四堵墙：此刻只有它，别的都在墙外等着。", "LabForge", "单任务"),
+        q("lf-one-tab", "一次只开一件事，世界就安静下来了。", "LabForge", "单任务"),
+        q("lf-shutdown", "到点收工，把没做完的交给明天——今晚的你不欠任何人。", "LabForge", "收工"),
     ]
 
     private static func q(_ id: String, _ text: String, _ author: String, _ tag: String) -> ResearchQuote {

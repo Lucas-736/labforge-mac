@@ -19,7 +19,7 @@ import Testing
     @Test func defaults() {
         let s = LabSettings()
         #expect(s.appearanceMode == .light)
-        #expect(s.dailyTargetHours == 8.0)
+        #expect(s.dailyTargetHours == 4.0)
         #expect(!s.reminderEnabled && s.reminderHour == 9 && s.reminderMinute == 0 && !s.launchAtLogin)
         #expect(AppearanceMode.default == .light)
         #expect(AppearanceMode.light.displayName == "Claude 暖浅色")
@@ -28,7 +28,7 @@ import Testing
     }
 
     @Test func clamping() {
-        #expect(LabSettings(dailyTargetHours: 0.2).dailyTargetHours == 1.0)
+        #expect(LabSettings(dailyTargetHours: 0.2).dailyTargetHours == 0.5)
         #expect(LabSettings(dailyTargetHours: 30).dailyTargetHours == 16.0)
         var s = LabSettings()
         s.dailyTargetHours = 100

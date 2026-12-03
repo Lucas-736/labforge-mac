@@ -47,15 +47,22 @@ public enum MenuBarDisplayStyle: String, Codable, Sendable, CaseIterable, Identi
 /// User preferences. Decoding is resilient: missing or invalid keys fall back to defaults,
 /// so v1 files (without the v1.1 profile / preference keys) load cleanly.
 public struct LabSettings: Codable, Sendable, Equatable, Hashable {
-    public static let dailyTargetRange: ClosedRange<Double> = 1.0...16.0
-    public static let weeklyTargetRange: ClosedRange<Double> = 5.0...112.0
+    public static let dailyTargetRange: ClosedRange<Double> = 0.5...16.0
+    public static let weeklyTargetRange: ClosedRange<Double> = 2.0...112.0
+    public static let weeklyFocusDaysRange: ClosedRange<Int> = 1...7
+    public static let focusMinutesRange: ClosedRange<Int> = 5...180
+    /// Peak 4 Hours: default daily deep-focus target for new users.
+    public static let defaultDailyTargetHours = 4.0
+    /// 4h × 5 days.
+    public static let defaultWeeklyTargetHours = 20.0
+    public static let defaultGapMicroActions: [String] = ["精读 1 篇论文摘要", "整理 3 条文献笔记", "推进 15 分钟核心草稿"]
     public static let sleepPromptThresholdRange: ClosedRange<Int> = 0...240
     public static let availableSoundNames: [String] = ["Glass", "Hero", "Pop", "Tink", "Submarine", "Purr"]
     public static let defaultSoundName = "Glass"
     public static let defaultResearcherName = "研究者"
 
     public var appearanceMode: AppearanceMode
-    /// Daily target in hours, always clamped to `1.0...16.0`.
+    /// Daily target in hours, always clamped to `0.5...16.0`.
     public var dailyTargetHours: Double {
         didSet { dailyTargetHours = Self.clampTarget(dailyTargetHours) }
     }
@@ -78,7 +85,7 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
 
     // MARK: v1.1 preferences
 
-    /// Weekly target in hours, always clamped to `5.0...112.0`.
+    /// Weekly target in hours, always clamped to `2.0...112.0`.
     public var weeklyTargetHours: Double {
         didSet { weeklyTargetHours = Self.clampWeeklyTarget(weeklyTargetHours) }
     }
@@ -94,9 +101,28 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
     /// Menu-bar-only mode: hide the Dock icon (`.accessory` activation policy). Defaults to `true`.
     public var hideDockIcon: Bool
 
+    // MARK: v1.2 Peak 4 Hours
+
+    /// Days per week with focus time the user aims for. Clamped to `1...7`.
+    public var weeklyFocusDaysTarget: Int {
+        didSet { weeklyFocusDaysTarget = Self.clamp(weeklyFocusDaysTarget, Self.weeklyFocusDaysRange) }
+    }
+    /// Default countdown length for a new focus session. Clamped to `5...180`.
+    public var defaultFocusMinutes: Int {
+        didSet { defaultFocusMinutes = Self.clamp(defaultFocusMinutes, Self.focusMinutesRange) }
+    }
+    public var quickCaptureShortcutEnabled: Bool
+    /// Gently nudge when a distraction app comes to the front during focus.
+    public var focusGuardEnabled: Bool
+    public var distractionAppBundleIDs: [String]
+    /// Offer "明天醒来第一件小事" on the first open of a day.
+    public var gentleWakePromptEnabled: Bool
+    /// Short suggestions for fragmented time between experiments.
+    public var gapMicroActions: [String]
+
     public init(
         appearanceMode: AppearanceMode = .light,
-        dailyTargetHours: Double = 8.0,
+        dailyTargetHours: Double = LabSettings.defaultDailyTargetHours,
         reminderEnabled: Bool = false,
         reminderHour: Int = 9,
         reminderMinute: Int = 0,
@@ -104,13 +130,20 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         researcherName: String = "",
         labName: String = "",
         researchFocus: String = "",
-        weeklyTargetHours: Double = 40.0,
+        weeklyTargetHours: Double = LabSettings.defaultWeeklyTargetHours,
         menuBarStyle: MenuBarDisplayStyle = .full,
         soundEnabled: Bool = true,
         soundName: String = LabSettings.defaultSoundName,
         globalShortcutEnabled: Bool = true,
         sleepPromptThresholdMinutes: Int = 30,
-        hideDockIcon: Bool = true
+        hideDockIcon: Bool = true,
+        weeklyFocusDaysTarget: Int = 5,
+        defaultFocusMinutes: Int = 15,
+        quickCaptureShortcutEnabled: Bool = true,
+        focusGuardEnabled: Bool = false,
+        distractionAppBundleIDs: [String] = [],
+        gentleWakePromptEnabled: Bool = true,
+        gapMicroActions: [String] = LabSettings.defaultGapMicroActions
     ) {
         self.appearanceMode = appearanceMode
         self.dailyTargetHours = Self.clampTarget(dailyTargetHours)
@@ -128,6 +161,13 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         self.globalShortcutEnabled = globalShortcutEnabled
         self.sleepPromptThresholdMinutes = Self.clamp(sleepPromptThresholdMinutes, Self.sleepPromptThresholdRange)
         self.hideDockIcon = hideDockIcon
+        self.weeklyFocusDaysTarget = Self.clamp(weeklyFocusDaysTarget, Self.weeklyFocusDaysRange)
+        self.defaultFocusMinutes = Self.clamp(defaultFocusMinutes, Self.focusMinutesRange)
+        self.quickCaptureShortcutEnabled = quickCaptureShortcutEnabled
+        self.focusGuardEnabled = focusGuardEnabled
+        self.distractionAppBundleIDs = distractionAppBundleIDs
+        self.gentleWakePromptEnabled = gentleWakePromptEnabled
+        self.gapMicroActions = gapMicroActions
     }
 
     /// Daily target expressed in seconds.
@@ -160,6 +200,8 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         case researcherName, labName, researchFocus, weeklyTargetHours, menuBarStyle
         case soundEnabled, soundName, globalShortcutEnabled, sleepPromptThresholdMinutes
         case hideDockIcon
+        case weeklyFocusDaysTarget, defaultFocusMinutes, quickCaptureShortcutEnabled, focusGuardEnabled
+        case distractionAppBundleIDs, gentleWakePromptEnabled, gapMicroActions
     }
 
     public init(from decoder: Decoder) throws {
@@ -184,7 +226,14 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
             soundName: value(String.self, .soundName, defaults.soundName),
             globalShortcutEnabled: value(Bool.self, .globalShortcutEnabled, defaults.globalShortcutEnabled),
             sleepPromptThresholdMinutes: value(Int.self, .sleepPromptThresholdMinutes, defaults.sleepPromptThresholdMinutes),
-            hideDockIcon: value(Bool.self, .hideDockIcon, defaults.hideDockIcon)
+            hideDockIcon: value(Bool.self, .hideDockIcon, defaults.hideDockIcon),
+            weeklyFocusDaysTarget: value(Int.self, .weeklyFocusDaysTarget, defaults.weeklyFocusDaysTarget),
+            defaultFocusMinutes: value(Int.self, .defaultFocusMinutes, defaults.defaultFocusMinutes),
+            quickCaptureShortcutEnabled: value(Bool.self, .quickCaptureShortcutEnabled, defaults.quickCaptureShortcutEnabled),
+            focusGuardEnabled: value(Bool.self, .focusGuardEnabled, defaults.focusGuardEnabled),
+            distractionAppBundleIDs: value([String].self, .distractionAppBundleIDs, defaults.distractionAppBundleIDs),
+            gentleWakePromptEnabled: value(Bool.self, .gentleWakePromptEnabled, defaults.gentleWakePromptEnabled),
+            gapMicroActions: value([String].self, .gapMicroActions, defaults.gapMicroActions)
         )
     }
 
@@ -206,16 +255,32 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         try c.encode(globalShortcutEnabled, forKey: .globalShortcutEnabled)
         try c.encode(sleepPromptThresholdMinutes, forKey: .sleepPromptThresholdMinutes)
         try c.encode(hideDockIcon, forKey: .hideDockIcon)
+        try c.encode(weeklyFocusDaysTarget, forKey: .weeklyFocusDaysTarget)
+        try c.encode(defaultFocusMinutes, forKey: .defaultFocusMinutes)
+        try c.encode(quickCaptureShortcutEnabled, forKey: .quickCaptureShortcutEnabled)
+        try c.encode(focusGuardEnabled, forKey: .focusGuardEnabled)
+        try c.encode(distractionAppBundleIDs, forKey: .distractionAppBundleIDs)
+        try c.encode(gentleWakePromptEnabled, forKey: .gentleWakePromptEnabled)
+        try c.encode(gapMicroActions, forKey: .gapMicroActions)
     }
 
     static func clampTarget(_ value: Double) -> Double {
-        guard value.isFinite else { return 8.0 }
+        guard value.isFinite else { return defaultDailyTargetHours }
         return min(max(value, dailyTargetRange.lowerBound), dailyTargetRange.upperBound)
     }
 
     static func clampWeeklyTarget(_ value: Double) -> Double {
-        guard value.isFinite else { return 40.0 }
+        guard value.isFinite else { return defaultWeeklyTargetHours }
         return min(max(value, weeklyTargetRange.lowerBound), weeklyTargetRange.upperBound)
+    }
+
+    /// `defaultFocusMinutes` as a countdown timer mode.
+    public var defaultFocusMode: FocusTimerMode { .countdown(clamping: defaultFocusMinutes) }
+
+    /// Trimmed, non-empty micro actions, falling back to the built-in list when none remain.
+    public var effectiveGapMicroActions: [String] {
+        let cleaned = gapMicroActions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return cleaned.isEmpty ? Self.defaultGapMicroActions : cleaned
     }
 
     static func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Int {

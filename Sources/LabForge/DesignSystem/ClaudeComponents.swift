@@ -811,3 +811,188 @@ struct ClaudeFlowLayout: Layout {
         return rows
     }
 }
+
+// MARK: - v1.2 Peak 4 Hours & planning
+
+/// Peak 4 Hours: four distinct rounded blocks, each filled by its own `0...1` fraction.
+/// Any non-zero fraction gets a minimum visible sliver so even 15 minutes lights up block 1.
+struct PeakHoursBlocksBar: View {
+    var fractions: [Double]
+    var height: CGFloat = 10
+
+    var body: some View {
+        let blocks = fractions.isEmpty ? [0, 0, 0, 0] : fractions
+        HStack(spacing: 4) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, raw in
+                let value = raw.isFinite ? min(max(raw, 0), 1) : 0
+                GeometryReader { geo in
+                    let shape = RoundedRectangle(cornerRadius: min(height / 2, ClaudeRadius.sm), style: .continuous)
+                    ZStack(alignment: .leading) {
+                        shape.fill(ClaudePalette.surfaceCreamStrong)
+                        shape.fill(value >= 1 ? ClaudePalette.primary : ClaudePalette.primary.opacity(0.82))
+                            .frame(width: value > 0 ? max(height * 0.8, geo.size.width * value) : 0)
+                    }
+                }
+                .frame(height: height)
+            }
+        }
+        .animation(.easeOut(duration: 0.35), value: blocks)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("巅峰 4 小时进度")
+        .accessibilityValue("已点亮 \(blocks.filter { $0 >= 1 }.count) / \(blocks.count) 格")
+    }
+}
+
+/// Calm pill strip for `FocusTimerMode.presets` (15m 起步 · 25m 番茄 · 45m 深度 · 自由).
+struct FocusModeStrip: View {
+    @Binding var selection: FocusTimerMode
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: compact ? 4 : 6) {
+            ForEach(FocusTimerMode.presets, id: \.self) { mode in
+                pill(mode)
+            }
+        }
+    }
+
+    private func label(_ mode: FocusTimerMode) -> String {
+        guard compact else { return mode.title }
+        return mode.minutes.map { "\($0)m" } ?? "自由"
+    }
+
+    private func pill(_ mode: FocusTimerMode) -> some View {
+        let isSelected = selection == mode
+        let shape = Capsule()
+        return Button {
+            selection = mode
+        } label: {
+            Text(label(mode))
+                .font(compact ? .system(size: 11.5, weight: .medium).monospacedDigit() : ClaudeTypography.caption.monospacedDigit())
+                .foregroundStyle(isSelected ? ClaudePalette.ink : ClaudePalette.muted)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, compact ? 0 : 12)
+                .frame(maxWidth: compact ? .infinity : nil, minHeight: compact ? 26 : 30)
+                .background(shape.fill(isSelected ? ClaudePalette.surfaceCard : Color.clear))
+                .overlay(shape.strokeBorder(isSelected ? ClaudePalette.primary.opacity(0.55) : ClaudePalette.hairlineSoft, lineWidth: 1))
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .help(mode.title)
+        .accessibilityLabel(mode.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .animation(.easeOut(duration: 0.15), value: isSelected)
+    }
+}
+
+/// Calm celebratory callout once today's core work (or Peak 4 Hours) is done.
+struct GuiltFreePlayBanner: View {
+    var compact = false
+
+    var body: some View {
+        HStack(alignment: compact ? .center : .top, spacing: compact ? 10 : 14) {
+            Image(systemName: "sparkles")
+                .font(.system(size: compact ? 12 : 15, weight: .regular))
+                .foregroundStyle(ClaudePalette.accentForeground)
+                .frame(width: compact ? 24 : 34, height: compact ? 24 : 34)
+                .background(Circle().fill(ClaudePalette.canvas))
+                .overlay(Circle().strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+            if compact {
+                Text("今日正事已赢 · 剩下时间安心去玩")
+                    .font(ClaudeTypography.serif(13.5))
+                    .tracking(-0.2)
+                    .foregroundStyle(ClaudePalette.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("今日正事已赢")
+                        .claudeDisplay(19, tracking: -0.3)
+                        .foregroundStyle(ClaudePalette.ink)
+                    Text("剩下时间安心去打游戏或看小说，零负罪感。休息也是科研的一部分。")
+                        .font(ClaudeTypography.bodySM)
+                        .foregroundStyle(ClaudePalette.body)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(compact ? 10 : 18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: compact ? ClaudeRadius.md : ClaudeRadius.lg, style: .continuous)
+            .fill(ClaudePalette.surfaceCard))
+        .overlay(RoundedRectangle(cornerRadius: compact ? ClaudeRadius.md : ClaudeRadius.lg, style: .continuous)
+            .strokeBorder(ClaudePalette.primary.opacity(0.28), lineWidth: 1))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Muted quadrant pill: tiny tone dot + "Q2 巅峰主战场".
+struct QuadrantBadge: View {
+    let quadrant: EisenhowerQuadrant
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(ClaudePalette.quadrant(quadrant))
+                .frame(width: 6, height: 6)
+            Text(compact ? "Q\(quadrant.sortOrder + 1)" : "Q\(quadrant.sortOrder + 1) \(quadrant.shortTitle)")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(ClaudePalette.body)
+        }
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, compact ? 7 : 8)
+        .padding(.vertical, 2.5)
+        .background(Capsule().fill(ClaudePalette.surfaceSoft))
+        .overlay(Capsule().strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+        .help("\(quadrant.title) · \(quadrant.subtitle)")
+        .accessibilityLabel("象限：\(quadrant.title)")
+    }
+}
+
+/// Muted time-box pill (清醒高峰 / 平稳执行 / 晚间轻缓).
+struct TimeBoxBadge: View {
+    let slot: TimeBoxSlot
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: slot.symbolName)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(ClaudePalette.mutedSoft)
+            Text(slot.title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(ClaudePalette.body)
+        }
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2.5)
+        .background(Capsule().fill(ClaudePalette.canvas))
+        .overlay(Capsule().strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+        .help(slot.subtitle)
+        .accessibilityLabel("时间盒：\(slot.title)")
+    }
+}
+
+/// Round checkbox used by task rows.
+struct ClaudeCheckCircle: View {
+    let isOn: Bool
+    var size: CGFloat = 18
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: size, weight: .regular))
+                .foregroundStyle(isOn ? ClaudePalette.primary : ClaudePalette.mutedSoft)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .accessibilityLabel(isOn ? "已完成" : "未完成")
+    }
+}

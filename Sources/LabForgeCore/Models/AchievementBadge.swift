@@ -10,6 +10,9 @@ public enum BadgeID: String, Codable, Sendable, CaseIterable, Identifiable {
     case centurion100
     case legend500
     case logKeeper10
+    // v1.2 gentle anti-anxiety badges
+    case firstFifteen
+    case peakFourHours
 
     public var id: String { rawValue }
 }

@@ -70,6 +70,33 @@ final class NotificationService {
         center?.removePendingNotificationRequests(withIdentifiers: [Self.reminderIdentifier])
     }
 
+    // MARK: - One-shot notifications (silent no-op if unavailable or not authorized)
+
+    /// Delivered immediately when a focus block finishes.
+    func postFocusCompletedNotification(minutes: Int, taskTitle: String?) async {
+        let task = taskTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let body = task.isEmpty
+            ? "完成了 \(minutes) 分钟专注。起身喝口水、看看远处，再决定下一轮。"
+            : "「\(task)」专注了 \(minutes) 分钟。起身喝口水、看看远处，再决定下一轮。"
+        await postOneShot(prefix: "focus-completed", title: "LabForge · 这一轮专注完成了", body: body)
+    }
+
+    /// Gentle, non-judgmental nudge (e.g. a focus guard reminder while LabForge is in the background).
+    func postGentleNudgeNotification(title: String, body: String) async {
+        await postOneShot(prefix: "gentle-nudge", title: title, body: body)
+    }
+
+    private func postOneShot(prefix: String, title: String, body: String) async {
+        guard Self.isAvailable else { return }
+        switch await Self.fetchAuthorizationStatus() {
+        case .authorized, .provisional, .ephemeral:
+            let identifier = "com.labforge.app.\(prefix).\(UUID().uuidString)"
+            try? await Self.addOneShotRequest(identifier: identifier, title: title, body: body)
+        default:
+            return
+        }
+    }
+
     // MARK: - Nonisolated SDK bridges (Sendable-safe across macOS 15+ and newer SDKs)
 
     private nonisolated static func fetchAuthorizationStatus() async -> UNAuthorizationStatus {
@@ -102,16 +129,26 @@ final class NotificationService {
 
     private nonisolated static func addDailyRequest(identifier: String, hour: Int, minute: Int) async throws {
         let content = UNMutableNotificationContent()
-        content.title = "LabForge · 打卡提醒"
-        content.body = "新的一天，进实验室点一下「进入实验室打卡」，让今天的努力被记录下来。"
+        content.title = "LabForge · 今天的高峰 4 小时"
+        content.body = "不用和早起的人比，状态来了就是好时候。准备好了就打个卡，先专注 15 分钟，热起来再说。"
         content.sound = .default
 
         var components = DateComponents()
         components.hour = hour
         components.minute = minute
         let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: true)
-        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
+        try await add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
+    }
 
+    private nonisolated static func addOneShotRequest(identifier: String, title: String, body: String) async throws {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        try await add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+    }
+
+    private nonisolated static func add(_ request: UNNotificationRequest) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             UNUserNotificationCenter.current().add(request) { error in
                 if let error {

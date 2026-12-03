@@ -12,14 +12,14 @@
 #   7. Optional: install to /Applications (--install)
 #
 # Usage:
-#   ./scripts/build-app.sh [--install] [--skip-tests] [--version 1.0.0] [--build-number 1]
+#   ./scripts/build-app.sh [--install] [--skip-tests] [--version 1.2.0] [--build-number 3]
 #
 
 set -euo pipefail
 
 # --- Defaults ---------------------------------------------------------------
-VERSION="1.0.0"
-BUILD_NUMBER="1"
+VERSION="1.2.0"
+BUILD_NUMBER="3"
 INSTALL=0
 SKIP_TESTS=0
 

@@ -9,12 +9,12 @@ import Testing
         Dictionary(uniqueKeysWithValues: BadgeEngine.evaluate(sessions: sessions, dailyGoals: goals, now: now, calendar: cal).map { ($0.id, $0) })
     }
 
-    @Test func allNineLockedWhenEmpty() {
+    @Test func allElevenLockedWhenEmpty() {
         let list = BadgeEngine.evaluate(sessions: [], dailyGoals: [:], now: now, calendar: cal)
         #expect(list.map(\.id) == BadgeID.allCases)
-        #expect(list.count == 9)
+        #expect(list.count == 11)
         #expect(list.allSatisfy { !$0.isUnlocked && $0.progress == 0.0 && $0.unlockedDate == nil && !$0.title.isEmpty })
-        #expect(list.map(\.title) == ["初入研途", "早鸟进组", "连续 7 天", "连续 30 天", "深夜奋战", "单日 8 小时", "百小时达人", "五百小时传说", "日理万机"])
+        #expect(list.map(\.title) == ["初入研途", "早鸟进组", "连续 7 天", "连续 30 天", "深夜奋战", "单日 8 小时", "百小时达人", "五百小时传说", "日理万机", "十五分钟破冰", "巅峰四小时"])
     }
 
     @Test func firstSpark() {

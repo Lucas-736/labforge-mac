@@ -1,3 +1,4 @@
+import AppKit
 import LabForgeCore
 import SwiftUI
 
@@ -16,6 +17,7 @@ struct SettingsView: View {
                     ReminderSection()
                 }
                 MenuBarShortcutSoundSection()
+                FocusGuardAndCaptureSection()
                 LaunchAtLoginSection()
                 DataSection()
                 AboutSection()
@@ -172,12 +174,40 @@ private struct DailyTargetSection: View {
     var body: some View {
         @Bindable var vm = viewModel
         VStack(alignment: .leading, spacing: 16) {
-            ClaudeCardHeader(title: "目标时长", subtitle: "进度条、洞察与战报按此计算")
-            target(label: "每日目标时长", value: viewModel.dailyTargetHours, unit: "小时 / 天",
+            ClaudeCardHeader(title: "目标时长", subtitle: "推荐「巅峰 4 小时」：一天真正专注 4 小时，就已经很好。")
+            target(label: "每日目标时长（推荐 4h）", value: viewModel.dailyTargetHours, unit: "小时 / 天",
                    binding: $vm.dailyTargetHours, range: LabSettings.dailyTargetRange, step: 0.5)
             ClaudeDivider(color: ClaudePalette.hairline)
             target(label: "每周目标时长", value: viewModel.weeklyTargetHours, unit: "小时 / 周",
                    binding: $vm.weeklyTargetHours, range: LabSettings.weeklyTargetRange, step: 1.0)
+            ClaudeDivider(color: ClaudePalette.hairline)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("每周专注天数")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.muted)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("\(viewModel.weeklyFocusDaysTarget)")
+                        .font(.system(size: 34, weight: .light).monospacedDigit())
+                        .foregroundStyle(ClaudePalette.ink)
+                    Text("天 / 周 · 其余日子允许无愧疚休息")
+                        .font(ClaudeTypography.bodySM)
+                        .foregroundStyle(ClaudePalette.muted)
+                    Spacer()
+                    Stepper("", value: $vm.weeklyFocusDaysTarget, in: LabSettings.weeklyFocusDaysRange)
+                        .labelsHidden()
+                }
+            }
+            ClaudeDivider(color: ClaudePalette.hairline)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("默认专注起步时长")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.muted)
+                FocusModeStrip(selection: $vm.defaultFocusModeSetting)
+                Text("不想开始的时候，只做 15 分钟就好——开始本身就是胜利。")
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .claudeCard(.card)
     }
@@ -506,5 +536,266 @@ private struct StatusBanner: View {
         case .warn: return ClaudePalette.warning
         case .neutral: return ClaudePalette.muted
         }
+    }
+}
+
+// MARK: - Quick capture, focus guard & gentle prompts
+
+private struct FocusGuardAndCaptureSection: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        @Bindable var vm = viewModel
+        VStack(alignment: .leading, spacing: 18) {
+            ClaudeCardHeader(title: "闪念速记与专注守卫", subtitle: "温和地保护专注，从不强制关闭任何应用。")
+
+            SettingsRow(icon: "square.and.pencil", title: "全局闪念速记 \(GlobalHotKeyService.quickCaptureShortcutLabel)",
+                        detail: viewModel.quickCaptureShortcutStatusText,
+                        detailColor: viewModel.quickCaptureShortcutEnabled && !viewModel.isQuickCaptureShortcutRegistered
+                            ? ClaudePalette.error : ClaudePalette.muted) {
+                Toggle("", isOn: $vm.quickCaptureShortcutEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            SettingsRow(icon: "shield.lefthalf.filled", title: "专注守卫（分心 App 温和提醒）",
+                        detail: guardDetail) {
+                Toggle("", isOn: $vm.focusGuardEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            if viewModel.focusGuardEnabled {
+                DistractionAppPicker()
+                    .padding(.leading, 44)
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            SettingsRow(icon: "sunrise", title: "温和开机首单提示",
+                        detail: "每天第一次打开时，邀请你先专注 15 分钟（并带上昨晚写下的第一步）") {
+                Toggle("", isOn: $vm.gentleWakePromptEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            GapMicroActionsEditor()
+        }
+        .claudeCard(.canvas)
+    }
+
+    private var guardDetail: String {
+        let count = viewModel.distractionAppBundleIDs.count
+        if !viewModel.focusGuardEnabled { return "倒计时专注中切到分心应用时，右上角轻声提醒一次；无需任何系统权限" }
+        return count == 0 ? "请在下方勾选需要提醒的应用" : "已选 \(count) 个应用 · 仅在倒计时专注时生效，同一应用 60 秒内只提醒一次"
+    }
+}
+
+private struct SettingsRow<Control: View>: View {
+    let icon: String
+    let title: String
+    let detail: String
+    var detailColor: Color = ClaudePalette.muted
+    @ViewBuilder var control: () -> Control
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 14) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(ClaudePalette.primary)
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(ClaudePalette.surfaceSoft))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(ClaudeTypography.titleSM)
+                    .foregroundStyle(ClaudePalette.ink)
+                Text(detail)
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(detailColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            control()
+        }
+    }
+}
+
+/// Searchable, scrollable list of candidate apps with icons and a running badge.
+private struct DistractionAppPicker: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    @State private var apps: [FocusGuardService.InstalledAppInfo] = []
+    @State private var icons: [String: NSImage] = [:]
+    @State private var query = ""
+    @State private var loaded = false
+
+    private var filtered: [FocusGuardService.InstalledAppInfo] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let list = q.isEmpty ? apps : apps.filter {
+            $0.name.localizedCaseInsensitiveContains(q) || $0.bundleIdentifier.localizedCaseInsensitiveContains(q)
+        }
+        // Selected first, keeping discovery order otherwise.
+        return list.filter { viewModel.isDistractionApp($0.bundleIdentifier) }
+            + list.filter { !viewModel.isDistractionApp($0.bundleIdentifier) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                TextField("搜索应用…", text: $query)
+                    .claudeTextField(height: 32)
+                Button {
+                    refresh()
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
+            }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(filtered) { app in
+                        row(app)
+                        ClaudeDivider(color: ClaudePalette.hairlineSoft)
+                    }
+                    if loaded && filtered.isEmpty {
+                        Text("没有匹配的应用。")
+                            .font(ClaudeTypography.bodySM)
+                            .foregroundStyle(ClaudePalette.mutedSoft)
+                            .padding(12)
+                    }
+                }
+            }
+            .frame(height: 220)
+            .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+            .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous))
+        }
+        .onAppear { if !loaded { refresh() } }
+    }
+
+    private func row(_ app: FocusGuardService.InstalledAppInfo) -> some View {
+        let selected = viewModel.isDistractionApp(app.bundleIdentifier)
+        return Button {
+            viewModel.toggleDistractionApp(app.bundleIdentifier)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: selected ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(selected ? ClaudePalette.primary : ClaudePalette.mutedSoft)
+                Group {
+                    if let icon = icons[app.bundleIdentifier] {
+                        Image(nsImage: icon).resizable()
+                    } else {
+                        Image(systemName: "app").foregroundStyle(ClaudePalette.mutedSoft)
+                    }
+                }
+                .frame(width: 20, height: 20)
+                .onAppear {
+                    if icons[app.bundleIdentifier] == nil, app.appPath != nil {
+                        icons[app.bundleIdentifier] = app.loadIcon()
+                    }
+                }
+                Text(app.name)
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(ClaudePalette.ink)
+                    .lineLimit(1)
+                Text(app.bundleIdentifier)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 6)
+                if app.isRunning {
+                    Text("运行中")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(ClaudePalette.accentForeground)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(ClaudePalette.primary.opacity(0.1)))
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+    }
+
+    private func refresh() {
+        Task { @MainActor in
+            let discovered = await FocusGuardService.discoverCandidateAppsAsync()
+            // Keep already-selected apps visible even if they are no longer installed.
+            let known = Set(discovered.map(\.bundleIdentifier))
+            let missing = viewModel.distractionAppBundleIDs.filter { !known.contains($0) }.map {
+                FocusGuardService.InstalledAppInfo(bundleIdentifier: $0, name: $0, appPath: nil, isRunning: false)
+            }
+            apps = discovered + missing
+            loaded = true
+        }
+    }
+}
+
+/// Up to 5 short "15m 空档微行动" suggestions.
+private struct GapMicroActionsEditor: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        let actions = viewModel.gapMicroActions
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("15m 空档微行动")
+                        .font(ClaudeTypography.titleSM)
+                        .foregroundStyle(ClaudePalette.ink)
+                    Text("实验间隙的碎片时间，点一下就开始 15 分钟专注（最多 5 条）")
+                        .font(ClaudeTypography.bodySM)
+                        .foregroundStyle(ClaudePalette.muted)
+                }
+                Spacer()
+                Button("恢复默认") { viewModel.gapMicroActions = LabSettings.defaultGapMicroActions }
+                    .buttonStyle(ClaudeTextButtonStyle())
+            }
+            ForEach(actions.indices, id: \.self) { index in
+                HStack(spacing: 8) {
+                    Text("\(index + 1)")
+                        .font(ClaudeTypography.number(11, weight: .medium))
+                        .foregroundStyle(ClaudePalette.mutedSoft)
+                        .frame(width: 14)
+                    TextField("例如：精读 1 篇论文摘要", text: binding(index))
+                        .claudeTextField(height: 32)
+                    Button {
+                        var list = viewModel.gapMicroActions
+                        guard list.indices.contains(index) else { return }
+                        list.remove(at: index)
+                        viewModel.gapMicroActions = list
+                    } label: {
+                        Image(systemName: "minus")
+                    }
+                    .buttonStyle(ClaudeIconButtonStyle(size: 26))
+                }
+            }
+            if actions.count < LabForgeViewModel.maxGapMicroActions {
+                Button {
+                    viewModel.gapMicroActions = actions + [""]
+                } label: {
+                    Label("添加一条", systemImage: "plus")
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
+            }
+        }
+    }
+
+    private func binding(_ index: Int) -> Binding<String> {
+        Binding(
+            get: { viewModel.gapMicroActions.indices.contains(index) ? viewModel.gapMicroActions[index] : "" },
+            set: { newValue in
+                var list = viewModel.gapMicroActions
+                guard list.indices.contains(index) else { return }
+                list[index] = String(newValue.prefix(40))
+                viewModel.gapMicroActions = list
+            })
     }
 }

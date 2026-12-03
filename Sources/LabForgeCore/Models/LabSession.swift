@@ -10,6 +10,12 @@ public struct LabSession: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var isManualEntry: Bool
     /// Kind of work. Missing / unknown values in older files decode as `.experiment`.
     public var category: SessionCategory
+    /// v1.2 planned countdown minutes for this session (clamped to `1...180` when present).
+    public var plannedFocusMinutes: Int?
+    /// v1.2 active countdown deadline (cleared once completed, extended, or closed).
+    public var plannedCountdownEnd: Date?
+    /// v1.2 linked `TaskItem.id` when started from a planned/matrix task.
+    public var focusTaskID: UUID?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -21,6 +27,9 @@ public struct LabSession: Codable, Sendable, Equatable, Hashable, Identifiable {
         notes: String = "",
         isManualEntry: Bool = false,
         category: SessionCategory = .experiment,
+        plannedFocusMinutes: Int? = nil,
+        plannedCountdownEnd: Date? = nil,
+        focusTaskID: UUID? = nil,
         createdAt: Date? = nil,
         updatedAt: Date? = nil
     ) {
@@ -31,17 +40,22 @@ public struct LabSession: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.notes = notes
         self.isManualEntry = isManualEntry
         self.category = category
+        self.plannedFocusMinutes = plannedFocusMinutes.map { FocusTimerMode.countdown(clamping: $0).minutes ?? $0 }
+        self.plannedCountdownEnd = plannedCountdownEnd
+        self.focusTaskID = focusTaskID
         let created = createdAt ?? startTime
         self.createdAt = created
         self.updatedAt = updatedAt ?? created
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, startTime, endTime, goal, notes, isManualEntry, category, createdAt, updatedAt
+        case id, startTime, endTime, goal, notes, isManualEntry, category
+        case plannedFocusMinutes, plannedCountdownEnd, focusTaskID
+        case createdAt, updatedAt
     }
 
-    /// v1 fields keep their original strictness; `category` (added in v1.1) is optional and
-    /// falls back to `.experiment` when missing or malformed.
+    /// v1 fields keep their original strictness; `category` (v1.1) and v1.2 focus metadata are
+    /// optional and degrade safely when missing or malformed.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decode(UUID.self, forKey: .id)
@@ -51,8 +65,28 @@ public struct LabSession: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.notes = try c.decode(String.self, forKey: .notes)
         self.isManualEntry = try c.decode(Bool.self, forKey: .isManualEntry)
         self.category = (try? c.decodeIfPresent(SessionCategory.self, forKey: .category)) ?? .experiment
+        let rawMinutes = (try? c.decodeIfPresent(Int.self, forKey: .plannedFocusMinutes)) ?? nil
+        self.plannedFocusMinutes = rawMinutes.map { FocusTimerMode.countdown(clamping: $0).minutes ?? $0 }
+        self.plannedCountdownEnd = (try? c.decodeIfPresent(Date.self, forKey: .plannedCountdownEnd)) ?? nil
+        self.focusTaskID = (try? c.decodeIfPresent(UUID.self, forKey: .focusTaskID)) ?? nil
         self.createdAt = try c.decode(Date.self, forKey: .createdAt)
         self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(startTime, forKey: .startTime)
+        try c.encodeIfPresent(endTime, forKey: .endTime)
+        try c.encode(goal, forKey: .goal)
+        try c.encode(notes, forKey: .notes)
+        try c.encode(isManualEntry, forKey: .isManualEntry)
+        try c.encode(category, forKey: .category)
+        try c.encodeIfPresent(plannedFocusMinutes, forKey: .plannedFocusMinutes)
+        try c.encodeIfPresent(plannedCountdownEnd, forKey: .plannedCountdownEnd)
+        try c.encodeIfPresent(focusTaskID, forKey: .focusTaskID)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(updatedAt, forKey: .updatedAt)
     }
 
     /// `true` while the session has no end time.

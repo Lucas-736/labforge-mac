@@ -10,14 +10,31 @@ struct TodayDashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 header
+                if viewModel.shouldShowGentleWakePrompt {
+                    GentleWakeBanner()
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
                 if let prompt = viewModel.pendingSleepRecovery {
                     SleepRecoveryBanner(prompt: prompt)
                         .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+                if let prompt = viewModel.focusCompletionPrompt {
+                    FocusCompletionBanner(prompt: prompt)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+                if viewModel.hasEarnedGuiltFreePlay {
+                    GuiltFreePlayBanner()
+                        .transition(.opacity)
                 }
                 HStack(alignment: .top, spacing: 20) {
                     HeroCheckInCard()
                         .frame(maxWidth: .infinity)
                     QuoteCard()
+                        .frame(width: 300)
+                }
+                HStack(alignment: .top, spacing: 20) {
+                    TodayCoreTasksCard()
+                    TodaySparkNotesCard()
                         .frame(width: 300)
                 }
                 HStack(alignment: .top, spacing: 20) {
@@ -32,6 +49,8 @@ struct TodayDashboardView: View {
         }
         .scrollContentBackground(.hidden)
         .animation(.easeOut(duration: 0.2), value: viewModel.pendingSleepRecovery)
+        .animation(.easeOut(duration: 0.2), value: viewModel.focusCompletionPrompt)
+        .animation(.easeOut(duration: 0.2), value: viewModel.shouldShowGentleWakePrompt)
         .sheet(isPresented: $isEditingProfile) {
             QuickProfileEditorSheet(researcherName: $vm.researcherName, labName: $vm.labName,
                                     researchFocus: $vm.researchFocus)
@@ -80,7 +99,7 @@ private struct HeroCheckInCard: View {
                 HStack {
                     HStack(spacing: 8) {
                         StatusDot(active: viewModel.isActive)
-                        Text(viewModel.isActive ? "实验进行中" : (viewModel.todaySessions.isEmpty ? "尚未打卡" : "今日已收工"))
+                        Text(stateCaption)
                             .font(ClaudeTypography.caption)
                             .foregroundStyle(ClaudePalette.muted)
                     }
@@ -89,21 +108,28 @@ private struct HeroCheckInCard: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(DurationFormatter.liveTimer(viewModel.isActive ? viewModel.activeElapsedSeconds : viewModel.todayTotalSeconds))
+                    Text(timerText)
                         .font(ClaudeTypography.heroTimer)
                         .foregroundStyle(ClaudePalette.ink)
                         .contentTransition(.numericText())
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
-                    Text(viewModel.isActive
-                         ? "本次实验 · 今日累计 \(DurationFormatter.humanReadable(viewModel.todayTotalSeconds))"
-                         : "今日累计时长")
+                    Text(timerSubtitle)
                         .font(ClaudeTypography.bodySM)
                         .foregroundStyle(ClaudePalette.muted)
                 }
 
+                if !viewModel.isActive {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("专注起步时长")
+                            .font(ClaudeTypography.caption)
+                            .foregroundStyle(ClaudePalette.mutedSoft)
+                        FocusModeStrip(selection: $vm.selectedTimerMode)
+                    }
+                }
+
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(viewModel.isActive ? "本次实验分类" : "下一段实验分类")
+                    Text(viewModel.isActive ? "本次专注分类" : "下一段专注分类")
                         .font(ClaudeTypography.caption)
                         .foregroundStyle(ClaudePalette.mutedSoft)
                     ViewThatFits(in: .horizontal) {
@@ -114,8 +140,8 @@ private struct HeroCheckInCard: View {
 
                 VStack(spacing: 8) {
                     Button(action: viewModel.toggleCheckIn) {
-                        Label(viewModel.isActive ? "结束实验收工" : "进入实验室打卡",
-                              systemImage: viewModel.isActive ? "stop.circle" : "flame")
+                        Label(viewModel.isActive ? "结束本次专注" : MenuBarPopoverView.primaryCTA(for: viewModel.selectedTimerMode),
+                              systemImage: viewModel.isActive ? "stop.circle" : "play.fill")
                             .font(.system(size: 15, weight: .medium))
                     }
                     .buttonStyle(ClaudePrimaryButtonStyle(fullWidth: true, height: 48))
@@ -136,7 +162,7 @@ private struct HeroCheckInCard: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("每日目标")
+                        Text(viewModel.peakTargetLabel)
                             .font(ClaudeTypography.caption)
                             .foregroundStyle(ClaudePalette.muted)
                         Spacer()
@@ -144,7 +170,17 @@ private struct HeroCheckInCard: View {
                             .font(ClaudeTypography.number(12, weight: .medium))
                             .foregroundStyle(ClaudePalette.body)
                     }
-                    ClaudeProgressBar(value: viewModel.dailyTargetProgress)
+                    PeakHoursBlocksBar(fractions: viewModel.peakBlockFractions, height: 12)
+                    HStack {
+                        Text("本周节奏")
+                            .font(ClaudeTypography.caption)
+                            .foregroundStyle(ClaudePalette.muted)
+                        Spacer()
+                        Text("本周守住 \(week.activeDays) / \(week.weeklyFocusDaysTarget) 个专注日")
+                            .font(ClaudeTypography.number(12, weight: .medium))
+                            .foregroundStyle(week.remainingFocusDays == 0 ? ClaudePalette.accentForeground : ClaudePalette.body)
+                    }
+                    .padding(.top, 4)
                     HStack {
                         Text("本周目标")
                             .font(ClaudeTypography.caption)
@@ -164,8 +200,32 @@ private struct HeroCheckInCard: View {
         .claudeCard(.canvas, padding: 28, radius: ClaudeRadius.xl)
     }
 
+    private var stateCaption: String {
+        if viewModel.activeRemainingSeconds != nil {
+            if let title = viewModel.activeFocusTask?.trimmedTitle, !title.isEmpty { return "专注倒计时 · \(title)" }
+            return "专注倒计时 · \(viewModel.activePlannedMinutes ?? 15) 分钟"
+        }
+        if viewModel.isActive { return viewModel.focusCompletionPrompt != nil ? "已到点 · 计时继续" : "专注进行中" }
+        if viewModel.restRemainingSeconds != nil { return "休息中" }
+        return viewModel.todaySessions.isEmpty ? "今天还没开始 · 随时都好" : "今日已收工"
+    }
+
+    private var timerText: String {
+        if let remaining = viewModel.activeRemainingSeconds { return LabForgeViewModel.countdownString(remaining) }
+        if !viewModel.isActive, let rest = viewModel.restRemainingSeconds { return LabForgeViewModel.countdownString(rest) }
+        return DurationFormatter.liveTimer(viewModel.isActive ? viewModel.activeElapsedSeconds : viewModel.todayTotalSeconds)
+    }
+
+    private var timerSubtitle: String {
+        let today = DurationFormatter.humanReadable(viewModel.todayTotalSeconds)
+        if viewModel.activeRemainingSeconds != nil { return "剩余时间 · 今日累计 \(today)" }
+        if viewModel.isActive { return "本次专注 · 今日累计 \(today)" }
+        if viewModel.restRemainingSeconds != nil { return "休息剩余 · 今日累计 \(today)" }
+        return "今日累计时长"
+    }
+
     private var shortcutHint: String {
-        let action = viewModel.isActive ? "收工" : "打卡"
+        let action = viewModel.isActive ? "收工" : "开始"
         if viewModel.isGlobalShortcutRegistered {
             return "⌘↩ \(action) · 任意应用中 \(GlobalHotKeyService.shortcutLabel)"
         }
@@ -239,7 +299,7 @@ private struct GoalAndLogCard: View {
         @Bindable var vm = viewModel
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 10) {
-                ClaudeCardHeader(title: "今日实验目标", subtitle: "写下今天最想推进的一件事")
+                ClaudeCardHeader(title: "今日实验目标", subtitle: "可选 · 没有绑定任务时，会作为专注的目标")
                 TextField("例如：完成 CD8⁺ T 细胞流式染色", text: $vm.todayGoal)
                     .claudeTextField()
                 let current = viewModel.todayGoal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -260,9 +320,9 @@ private struct GoalAndLogCard: View {
             }
             VStack(alignment: .leading, spacing: 10) {
                 ClaudeCardHeader(title: "今日科研日志",
-                                 subtitle: viewModel.canEditTodayLog ? "记录步骤、现象与下一步，自动保存" : "打卡后即可记录本次实验的日志")
+                                 subtitle: viewModel.canEditTodayLog ? "可选 · 记录步骤、现象与下一步，自动保存" : "可选 · 开始专注后即可记录")
                 ClaudeTextEditor(text: $vm.todayLog,
-                                 placeholder: viewModel.canEditTodayLog ? "今天观察到了什么？哪一步需要调整？" : "先点击「进入实验室打卡」",
+                                 placeholder: viewModel.canEditTodayLog ? "今天观察到了什么？哪一步需要调整？" : "先开始一段专注",
                                  minHeight: 140,
                                  isDisabled: !viewModel.canEditTodayLog)
             }
@@ -279,9 +339,9 @@ private struct TodaySessionsCard: View {
     var body: some View {
         let sessions = viewModel.todaySessions
         VStack(alignment: .leading, spacing: 14) {
-            ClaudeCardHeader(title: "今日实验记录", subtitle: "\(sessions.count) 段 · \(DurationFormatter.humanReadable(viewModel.todayTotalSeconds))")
+            ClaudeCardHeader(title: "今日记录", subtitle: "\(sessions.count) 段 · \(DurationFormatter.humanReadable(viewModel.todayTotalSeconds))")
             if sessions.isEmpty {
-                Text("还没有记录。打卡后，每一段实验都会出现在这里。")
+                Text("还没有记录。每一段专注都会安静地出现在这里。")
                     .font(ClaudeTypography.bodySM)
                     .foregroundStyle(ClaudePalette.mutedSoft)
                     .padding(.vertical, 8)
@@ -377,5 +437,160 @@ private struct SleepRecoveryBanner: View {
         let minutes = max(0, Int(prompt.awaySeconds / 60))
         let h = minutes / 60, m = minutes % 60
         return h > 0 ? "\(h) 小时 \(m) 分钟" : "\(m) 分钟"
+    }
+}
+
+// MARK: - Core tasks & spark notes
+
+private struct TodayCoreTasksCard: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        let tasks = viewModel.dailyFocusTasks
+        VStack(alignment: .leading, spacing: 14) {
+            ClaudeCardHeader(title: "今日核心正事（1–3 件）",
+                             subtitle: tasks.isEmpty ? "只写最重要的一件也可以" : "已完成 \(tasks.filter(\.isCompleted).count) / \(tasks.count) · 做完就安心休息") {
+                Button("整理计划与矩阵 →") { viewModel.selectedTab = .plan }
+                    .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+            }
+            if !tasks.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(tasks) { task in
+                        CoreFocusTaskRow(task: task)
+                    }
+                }
+            }
+            if tasks.count < TaskPlanningEngine.maxDailyFocusTasks {
+                CoreTaskQuickAddField(placeholder: tasks.isEmpty ? "今天最重要的一件事是…" : "添加今日正事…")
+            }
+        }
+        .claudeCard(.canvas, padding: 24)
+    }
+}
+
+private struct TodaySparkNotesCard: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        let notes = viewModel.unresolvedSparkNotes
+        VStack(alignment: .leading, spacing: 12) {
+            ClaudeCardHeader(title: "闪念便条", subtitle: notes.isEmpty ? "专注时的杂念，先存起来" : "\(notes.count) 条待处理") {
+                Button {
+                    viewModel.openQuickCapture()
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                }
+                .buttonStyle(ClaudeIconButtonStyle(size: 28))
+                .help("速记 \(GlobalHotKeyService.quickCaptureShortcutLabel)")
+            }
+            if notes.isEmpty {
+                Text("随时按 \(GlobalHotKeyService.quickCaptureShortcutLabel)，在任意应用中记下分心念头。")
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(notes.prefix(4).enumerated()), id: \.element.id) { index, note in
+                        if index > 0 { ClaudeDivider(color: ClaudePalette.hairlineSoft) }
+                        SparkNoteRow(note: note, compact: true)
+                    }
+                }
+                if notes.count > 4 {
+                    Button("查看全部 \(notes.count) 条 →") { viewModel.selectedTab = .plan }
+                        .buttonStyle(ClaudeTextButtonStyle())
+                }
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+        .claudeCard(.soft, padding: 20)
+    }
+}
+
+// MARK: - Gentle wake & completion banners
+
+/// First open of the day: never scolds for waking late, offers a 15-minute warm-up.
+private struct GentleWakeBanner: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        let first = viewModel.latestTomorrowFirstStep
+        HStack(alignment: .top, spacing: 16) {
+            Image(systemName: "sunrise")
+                .font(.system(size: 17, weight: .regular))
+                .foregroundStyle(ClaudePalette.accentForeground)
+                .frame(width: 36, height: 36)
+                .background(Circle().fill(ClaudePalette.canvas))
+                .overlay(Circle().strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+            VStack(alignment: .leading, spacing: 4) {
+                Text("醒来就是好时候")
+                    .font(ClaudeTypography.serif(18))
+                    .tracking(-0.3)
+                    .foregroundStyle(ClaudePalette.ink)
+                Text(first.map { "昨晚留给自己的第一步：「\($0.step)」。先做 15 分钟，热起来再说。" }
+                     ?? "不用和早起的人比。先专注 15 分钟，热起来再决定今天的节奏。")
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(ClaudePalette.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button {
+                        viewModel.startFocus(mode: .fifteen, goalOverride: first?.step)
+                        viewModel.dismissGentleWakePrompt()
+                    } label: {
+                        Label(first == nil ? "先专注 15 分钟" : "直接 15m 开干", systemImage: "play.fill")
+                    }
+                    .buttonStyle(ClaudePrimaryButtonStyle(height: 32))
+                    Button("稍后再说", action: viewModel.dismissGentleWakePrompt)
+                        .buttonStyle(ClaudeTextButtonStyle())
+                        .padding(.leading, 6)
+                }
+                .padding(.top, 6)
+            }
+            Spacer(minLength: 0)
+        }
+        .claudeCard(.soft, padding: 18)
+    }
+}
+
+/// Countdown reached: the session keeps running until the user picks what's next.
+private struct FocusCompletionBanner: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    let prompt: FocusCompletionPrompt
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 16) {
+            Image(systemName: "checkmark.seal")
+                .font(.system(size: 17, weight: .regular))
+                .foregroundStyle(ClaudePalette.accentForeground)
+                .frame(width: 36, height: 36)
+                .background(Circle().fill(ClaudePalette.canvas))
+                .overlay(Circle().strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+            VStack(alignment: .leading, spacing: 4) {
+                Text("这 \(prompt.plannedMinutes) 分钟完成了")
+                    .font(ClaudeTypography.serif(18))
+                    .tracking(-0.3)
+                    .foregroundStyle(ClaudePalette.ink)
+                Text(prompt.taskTitle.map { "「\($0)」· 计时仍在继续，不丢一秒。状态正好就顺手继续，累了就休息 5 分钟。" }
+                     ?? "计时仍在继续，不丢一秒。状态正好就顺手继续，累了就休息 5 分钟。")
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(ClaudePalette.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("顺手继续", action: viewModel.continueAfterCountdown)
+                        .buttonStyle(ClaudePrimaryButtonStyle(height: 32))
+                    Button("休息 5m") { viewModel.finishAndStartRest() }
+                        .buttonStyle(ClaudeSecondaryButtonStyle(height: 32, compact: true))
+                    Button("收工") { viewModel.finishFocusSession() }
+                        .buttonStyle(ClaudeSecondaryButtonStyle(height: 32, compact: true))
+                    if prompt.taskID != nil {
+                        Button("完成任务并收工") { viewModel.finishFocusSession(completeActiveTask: true) }
+                            .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+                            .padding(.leading, 6)
+                    }
+                }
+                .padding(.top, 6)
+            }
+            Spacer(minLength: 0)
+        }
+        .claudeCard(.soft, padding: 18)
     }
 }

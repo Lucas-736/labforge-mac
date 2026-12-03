@@ -2,13 +2,13 @@ import AppKit
 import LabForgeCore
 import SwiftUI
 
-/// Menu bar extra window (~340pt).
+/// Menu bar extra window (~360pt): calm one-click daily execution, no panel tinkering.
 struct MenuBarPopoverView: View {
     @Environment(LabForgeViewModel.self) private var viewModel
     @Environment(\.openWindow) private var openWindow
+    @State private var notesExpanded = false
 
     var body: some View {
-        @Bindable var vm = viewModel
         let rank = viewModel.rankProgress
         let streak = viewModel.streak
 
@@ -20,120 +20,336 @@ struct MenuBarPopoverView: View {
                 ClaudeBadgePill(text: rank.currentRank.title, systemImage: rank.currentRank.symbolName)
                 StreakFlameBadge(streak: streak.currentStreak, lit: streak.isCheckedInToday)
             }
-            .padding(.bottom, 18)
+            .padding(.bottom, 14)
 
-            // Timer block
-            ZStack {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        StatusDot(active: viewModel.isActive)
-                        Text(viewModel.isActive ? "实验进行中" : "今日累计")
-                            .font(ClaudeTypography.caption)
-                            .foregroundStyle(ClaudePalette.muted)
-                    }
-                    Text(DurationFormatter.liveTimer(viewModel.isActive ? viewModel.activeElapsedSeconds : viewModel.todayTotalSeconds))
-                        .font(.system(size: 40, weight: .light).monospacedDigit())
-                        .foregroundStyle(ClaudePalette.ink)
-                        .contentTransition(.numericText())
-                    Text(viewModel.statusLine)
-                        .font(ClaudeTypography.serif(14))
-                        .tracking(-0.2)
-                        .foregroundStyle(ClaudePalette.body)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                SparkCelebrationView(trigger: viewModel.celebration)
-            }
-            .claudeCard(.card, padding: 18)
-            .padding(.bottom, 12)
-
-            CategorySelectorStrip(selection: $vm.activeCategory, compact: true)
+            timerBlock
                 .padding(.bottom, 12)
 
-            Button(action: viewModel.toggleCheckIn) {
-                Label(viewModel.isActive ? "结束实验收工" : "进入实验室打卡",
-                      systemImage: viewModel.isActive ? "stop.circle" : "flame")
+            if let prompt = viewModel.focusCompletionPrompt {
+                completionCard(prompt)
+                    .padding(.bottom, 12)
+            } else if let rest = viewModel.restRemainingSeconds, !viewModel.isActive {
+                restStrip(rest)
+                    .padding(.bottom, 12)
             }
-            .buttonStyle(ClaudePrimaryButtonStyle(fullWidth: true, height: 42))
-            .padding(.bottom, 16)
+
+            controls
+                .padding(.bottom, 12)
+
+            ViewThatFits(in: .vertical) {
+                middleSections
+                ScrollView(.vertical, showsIndicators: true) {
+                    middleSections
+                        .padding(.trailing, 4)
+                }
+                .frame(height: 260)
+            }
+            .padding(.bottom, 12)
+
+            ClaudeDivider().padding(.bottom, 10)
+            footer
+        }
+        .padding(18)
+        .frame(width: 360)
+        .frame(maxHeight: 640)
+        .background(ClaudePalette.canvas)
+        .animation(.easeOut(duration: 0.18), value: viewModel.focusCompletionPrompt)
+        .animation(.easeOut(duration: 0.18), value: notesExpanded)
+    }
+
+    private var middleSections: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if viewModel.hasEarnedGuiltFreePlay {
+                GuiltFreePlayBanner(compact: true)
+            }
 
             if let toast = viewModel.toast, toast.kind == .error {
                 Text(toast.text)
                     .font(ClaudeTypography.caption)
                     .foregroundStyle(ClaudePalette.error)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.bottom, 12)
             }
 
+            coreTasksSection
+
+            if !viewModel.isActive && viewModel.focusCompletionPrompt == nil {
+                microActionsSection
+            }
+
+            sparkNotesSection
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: Timer
+
+    private var timerBlock: some View {
+        ZStack {
             VStack(alignment: .leading, spacing: 8) {
-                Text("今日实验目标")
+                HStack(spacing: 6) {
+                    StatusDot(active: viewModel.isActive)
+                    Text(timerCaption)
+                        .font(ClaudeTypography.caption)
+                        .foregroundStyle(ClaudePalette.muted)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("\(DurationFormatter.menuBarDuration(viewModel.todayTotalSeconds)) / \(DurationFormatter.shortHours(viewModel.dailyTargetSeconds))")
+                        .font(ClaudeTypography.number(11.5, weight: .medium))
+                        .foregroundStyle(ClaudePalette.muted)
+                }
+                Text(timerText)
+                    .font(.system(size: 40, weight: .light).monospacedDigit())
+                    .foregroundStyle(ClaudePalette.ink)
+                    .contentTransition(.numericText())
+                    .lineLimit(1)
+                PeakHoursBlocksBar(fractions: viewModel.peakBlockFractions, height: 8)
+                Text(viewModel.statusLine)
+                    .font(ClaudeTypography.serif(13.5))
+                    .tracking(-0.2)
+                    .foregroundStyle(ClaudePalette.body)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            SparkCelebrationView(trigger: viewModel.celebration)
+        }
+        .claudeCard(.card, padding: 16)
+    }
+
+    private var timerCaption: String {
+        if let remaining = viewModel.activeRemainingSeconds, remaining >= 0 {
+            if let title = viewModel.activeFocusTask?.trimmedTitle, !title.isEmpty { return "专注倒计时 · \(title)" }
+            return "专注倒计时 · \(viewModel.activePlannedMinutes ?? 15) 分钟"
+        }
+        if viewModel.isActive { return viewModel.focusCompletionPrompt != nil ? "已到点 · 计时继续" : "专注进行中" }
+        return "今日累计 · \(viewModel.peakTargetLabel)"
+    }
+
+    private var timerText: String {
+        if let remaining = viewModel.activeRemainingSeconds { return LabForgeViewModel.countdownString(remaining) }
+        return DurationFormatter.liveTimer(viewModel.isActive ? viewModel.activeElapsedSeconds : viewModel.todayTotalSeconds)
+    }
+
+    // MARK: Completion & rest
+
+    private func completionCard(_ prompt: FocusCompletionPrompt) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("这 \(prompt.plannedMinutes) 分钟完成了")
+                .claudeDisplay(18, tracking: -0.3)
+                .foregroundStyle(ClaudePalette.ink)
+            Text(prompt.taskTitle.map { "「\($0)」· 计时仍在继续，不丢一秒。" } ?? "计时仍在继续，不丢一秒。")
+                .font(ClaudeTypography.bodySM)
+                .foregroundStyle(ClaudePalette.muted)
+                .lineLimit(2)
+            HStack(spacing: 6) {
+                Button("顺手继续", action: viewModel.continueAfterCountdown)
+                    .buttonStyle(ClaudePrimaryButtonStyle(fullWidth: true, height: 32))
+                Button("休息 5m") { viewModel.finishAndStartRest() }
+                    .buttonStyle(ClaudeSecondaryButtonStyle(fullWidth: true, height: 32))
+                Button("收工") { viewModel.finishFocusSession() }
+                    .buttonStyle(ClaudeSecondaryButtonStyle(fullWidth: true, height: 32))
+            }
+            if prompt.taskID != nil {
+                Button {
+                    viewModel.finishFocusSession(completeActiveTask: true)
+                } label: {
+                    Label("完成任务并收工", systemImage: "checkmark.circle")
+                }
+                .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+            }
+        }
+        .claudeCard(.soft, padding: 14)
+    }
+
+    private func restStrip(_ remaining: TimeInterval) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "cup.and.saucer")
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(ClaudePalette.accentForeground)
+            Text("休息中 · \(LabForgeViewModel.countdownString(remaining))")
+                .font(ClaudeTypography.number(13, weight: .medium))
+                .foregroundStyle(ClaudePalette.ink)
+            Spacer()
+            Button("跳过休息", action: viewModel.skipRest)
+                .buttonStyle(ClaudeTextButtonStyle())
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 38)
+        .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+        .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+    }
+
+    // MARK: Controls
+
+    @ViewBuilder
+    private var controls: some View {
+        @Bindable var vm = viewModel
+        if viewModel.isActive {
+            Button { viewModel.finishFocusSession() } label: {
+                Label("结束本次专注", systemImage: "stop.circle")
+            }
+            .buttonStyle(ClaudeSecondaryButtonStyle(fullWidth: true, height: 40))
+        } else {
+            VStack(spacing: 8) {
+                FocusModeStrip(selection: $vm.selectedTimerMode, compact: true)
+                Button { viewModel.startFocus() } label: {
+                    Label(Self.primaryCTA(for: viewModel.selectedTimerMode), systemImage: "play.fill")
+                }
+                .buttonStyle(ClaudePrimaryButtonStyle(fullWidth: true, height: 40))
+            }
+        }
+    }
+
+    static func primaryCTA(for mode: FocusTimerMode) -> String {
+        switch mode.minutes {
+        case nil: return "开始自由专注"
+        case 15?: return "先专注 15 分钟"
+        case let m?: return "开始专注 \(m) 分钟"
+        }
+    }
+
+    // MARK: Core tasks
+
+    private var coreTasksSection: some View {
+        let tasks = viewModel.dailyFocusTasks
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("今日核心正事（最多 3 件）")
                     .font(ClaudeTypography.caption)
                     .foregroundStyle(ClaudePalette.muted)
-                TextField("例如：完成 qPCR 引物验证", text: $vm.todayGoal)
-                    .claudeTextField(height: 36)
-                let current = viewModel.todayGoal.trimmingCharacters(in: .whitespacesAndNewlines)
-                let suggestions = Array(viewModel.recentGoals.filter { $0 != current }.prefix(3))
-                if !suggestions.isEmpty && (current.isEmpty || !viewModel.recentGoals.contains(current)) {
-                    ClaudeFlowLayout(spacing: 6, lineSpacing: 6) {
-                        ForEach(suggestions, id: \.self) { goal in
-                            SuggestionPill(text: goal, maxWidth: 140) { vm.todayGoal = goal }
-                        }
+                Spacer()
+                if !tasks.isEmpty {
+                    Text("\(tasks.filter(\.isCompleted).count)/\(tasks.count)")
+                        .font(ClaudeTypography.number(11.5, weight: .medium))
+                        .foregroundStyle(ClaudePalette.mutedSoft)
+                }
+            }
+            if !tasks.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(tasks) { task in
+                        CoreFocusTaskRow(task: task, compact: true)
                     }
                 }
             }
-            .padding(.bottom, 16)
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("每日目标进度")
-                        .font(ClaudeTypography.caption)
-                        .foregroundStyle(ClaudePalette.muted)
-                    Spacer()
-                    Text("\(DurationFormatter.menuBarDuration(viewModel.todayTotalSeconds)) / \(DurationFormatter.shortHours(viewModel.dailyTargetSeconds))")
-                        .font(ClaudeTypography.number(12, weight: .medium))
-                        .foregroundStyle(ClaudePalette.body)
-                }
-                ClaudeProgressBar(value: viewModel.dailyTargetProgress, height: 6)
-            }
-            .padding(.bottom, 18)
-
-            ClaudeDivider().padding(.bottom, 12)
-
-            HStack {
-                Button {
-                    if LabForgeAppDelegate.focusExistingDashboard() { return }
-                    openWindow(id: LabForgeApp.dashboardID)
-                    LabForgeAppDelegate.focusDashboardAfterOpen()
-                } label: {
-                    Label("打开主仪表盘", systemImage: "macwindow")
-                }
-                .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
-
-                Button {
-                    viewModel.toggleAppearance()
-                } label: {
-                    Image(systemName: viewModel.isEffectivelyDark ? "sun.max" : "moon")
-                }
-                .buttonStyle(ClaudeIconButtonStyle(size: 30))
-                .help("切换浅色 / 暖炭黑")
-
-                Spacer()
-
-                if viewModel.isGlobalShortcutRegistered {
-                    Text(GlobalHotKeyService.shortcutLabel)
-                        .font(ClaudeTypography.number(11))
-                        .foregroundStyle(ClaudePalette.mutedSoft)
-                        .help("全局快捷键：在任意应用中打卡 / 收工")
-                        .padding(.trailing, 6)
-                }
-
-                Button("退出") { NSApp.terminate(nil) }
-                    .buttonStyle(ClaudeTextButtonStyle())
-                    .keyboardShortcut("q")
+            if tasks.count < TaskPlanningEngine.maxDailyFocusTasks {
+                CoreTaskQuickAddField(height: 30)
             }
         }
-        .padding(20)
-        .frame(width: 340)
-        .background(ClaudePalette.canvas)
+    }
+
+    // MARK: Gap micro actions
+
+    private var microActionsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("15m 空档微行动")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.muted)
+            ClaudeFlowLayout(spacing: 6, lineSpacing: 6) {
+                ForEach(viewModel.effectiveGapMicroActions, id: \.self) { action in
+                    SuggestionPill(text: action, systemImage: "play.fill", maxWidth: 150) {
+                        viewModel.startGapMicroAction(action)
+                    }
+                    .help("立即专注 15 分钟：\(action)")
+                }
+            }
+        }
+    }
+
+    // MARK: Spark notes
+
+    private var sparkNotesSection: some View {
+        let notes = viewModel.unresolvedSparkNotes
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    notesExpanded.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: notesExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(ClaudePalette.mutedSoft)
+                            .frame(width: 10)
+                        Text("闪念便条")
+                            .font(ClaudeTypography.caption)
+                            .foregroundStyle(ClaudePalette.muted)
+                        if !notes.isEmpty {
+                            Text("\(notes.count)")
+                                .font(ClaudeTypography.number(10.5, weight: .medium))
+                                .foregroundStyle(ClaudePalette.accentForeground)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(ClaudePalette.primary.opacity(0.12)))
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .disabled(notes.isEmpty)
+                Spacer()
+                Button {
+                    viewModel.openQuickCapture()
+                } label: {
+                    Label(viewModel.isQuickCaptureShortcutRegistered ? "速记 \(GlobalHotKeyService.quickCaptureShortcutLabel)" : "速记",
+                          systemImage: "square.and.pencil")
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle(height: 26, compact: true))
+            }
+            if notesExpanded && !notes.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(notes.prefix(4).enumerated()), id: \.element.id) { index, note in
+                        if index > 0 { ClaudeDivider(color: ClaudePalette.hairlineSoft) }
+                        SparkNoteRow(note: note, compact: true)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+                if notes.count > 4 {
+                    Button("在「计划与矩阵」中查看全部 \(notes.count) 条") { openDashboard(tab: .plan) }
+                        .buttonStyle(ClaudeTextButtonStyle())
+                }
+            }
+        }
+    }
+
+    // MARK: Footer
+
+    private var footer: some View {
+        HStack(spacing: 6) {
+            Button { openDashboard(tab: nil) } label: {
+                Label("主仪表盘", systemImage: "macwindow")
+            }
+            .buttonStyle(ClaudeSecondaryButtonStyle(height: 28, compact: true))
+
+            Button { openDashboard(tab: .plan) } label: {
+                Label("计划与矩阵", systemImage: "square.grid.2x2")
+            }
+            .buttonStyle(ClaudeSecondaryButtonStyle(height: 28, compact: true))
+
+            Button {
+                viewModel.toggleAppearance()
+            } label: {
+                Image(systemName: viewModel.isEffectivelyDark ? "sun.max" : "moon")
+            }
+            .buttonStyle(ClaudeIconButtonStyle(size: 28))
+            .help("切换浅色 / 暖炭黑")
+
+            Spacer()
+
+            Button("退出") { NSApp.terminate(nil) }
+                .buttonStyle(ClaudeTextButtonStyle())
+                .keyboardShortcut("q")
+        }
+    }
+
+    private func openDashboard(tab: WorkbenchTab?) {
+        if let tab { viewModel.selectedTab = tab }
+        if LabForgeAppDelegate.focusExistingDashboard() { return }
+        openWindow(id: LabForgeApp.dashboardID)
+        LabForgeAppDelegate.focusDashboardAfterOpen()
     }
 }

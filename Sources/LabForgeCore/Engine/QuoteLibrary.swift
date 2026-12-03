@@ -37,6 +37,14 @@ public enum QuoteLibrary: Sendable {
         q("lf-patience", "Good science is mostly patience, wearing a lab coat.\n好的科研，多半是穿着白大褂的耐心。", "LabForge", "耐心"),
         q("lf-sleep", "睡眠也是实验方案的一部分。", "LabForge", "节奏"),
         q("lf-low-day", "允许自己有低产出的一天，但别放弃有记录的一天。", "LabForge", "记录"),
+        q("lf-peak-four", "一天里真正专注的 4 小时，胜过心不在焉的 12 小时。", "LabForge", "巅峰"),
+        q("lf-fifteen", "不想开始的时候，只做 15 分钟就好——开始本身就是胜利。", "LabForge", "起步"),
+        q("lf-two-three", "今天只盯住两三件真正重要的事，其余的可以先放一边。", "LabForge", "聚焦"),
+        q("lf-guilt-free", "核心正事做完了，就心安理得地去休息、去玩吧。", "LabForge", "休息"),
+        q("lf-peak-morning", "把最清醒的时段留给最难的那件事。", "LabForge", "巅峰"),
+        q("lf-enough", "专注够了就停下，留一点余力给明天的自己。", "LabForge", "节奏"),
+        q("lf-anxiety", "焦虑来自想做完所有事；平静来自只做好眼前这一件。", "LabForge", "平静"),
+        q("lf-first-step", "睡前写下明天第一件小事，醒来就不必和拖延谈判。", "LabForge", "起步"),
     ]
 
     private static func q(_ id: String, _ text: String, _ author: String, _ tag: String) -> ResearchQuote {

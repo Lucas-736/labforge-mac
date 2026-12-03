@@ -28,9 +28,12 @@ public enum InsightsEngine: Sendable {
         public var sessionCount: Int
         /// Full total of the previous calendar week.
         public var previousWeekSeconds: TimeInterval
+        /// Focus days the user aims for this week (`1...7`).
+        public var weeklyFocusDaysTarget: Int
 
         public init(weekStart: Date, weekEnd: Date, totalSeconds: TimeInterval, targetSeconds: TimeInterval,
-                    progress: Double, activeDays: Int, sessionCount: Int, previousWeekSeconds: TimeInterval) {
+                    progress: Double, activeDays: Int, sessionCount: Int, previousWeekSeconds: TimeInterval,
+                    weeklyFocusDaysTarget: Int = 5) {
             self.weekStart = weekStart
             self.weekEnd = weekEnd
             self.totalSeconds = totalSeconds
@@ -39,7 +42,16 @@ public enum InsightsEngine: Sendable {
             self.activeDays = activeDays
             self.sessionCount = sessionCount
             self.previousWeekSeconds = previousWeekSeconds
+            self.weeklyFocusDaysTarget = min(max(weeklyFocusDaysTarget, 1), 7)
         }
+
+        /// `activeDays / weeklyFocusDaysTarget`, clamped to `0...1`.
+        public var focusDaysProgress: Double {
+            weeklyFocusDaysTarget > 0 ? min(1, max(0, Double(activeDays) / Double(weeklyFocusDaysTarget))) : 0
+        }
+
+        /// Focus days still needed to reach the target (never negative).
+        public var remainingFocusDays: Int { max(0, weeklyFocusDaysTarget - activeDays) }
 
         /// Seconds still needed to reach the target (never negative).
         public var remainingSeconds: TimeInterval { max(0, targetSeconds - totalSeconds) }
@@ -80,7 +92,8 @@ public enum InsightsEngine: Sendable {
     // MARK: Weekly progress
 
     public static func weeklyProgress(sessions: [LabSession], weeklyTargetSeconds: TimeInterval,
-                                      now: Date = Date(), calendar: Calendar = .current) -> WeeklyProgress {
+                                      now: Date = Date(), calendar: Calendar = .current,
+                                      weeklyFocusDaysTarget: Int = 5) -> WeeklyProgress {
         let week = weekInterval(containing: now, calendar: calendar)
         let previous = weekInterval(containing: week.start.addingTimeInterval(-1), calendar: calendar)
         let byDay = CalendarDayHelper.secondsByDay(for: sessions, now: now, calendar: calendar)
@@ -99,7 +112,7 @@ public enum InsightsEngine: Sendable {
         let progress = target > 0 ? min(1, max(0, total / target)) : 0
         return WeeklyProgress(weekStart: week.start, weekEnd: week.end, totalSeconds: total, targetSeconds: target,
                               progress: progress, activeDays: activeDays, sessionCount: sessionCount,
-                              previousWeekSeconds: previousTotal)
+                              previousWeekSeconds: previousTotal, weeklyFocusDaysTarget: weeklyFocusDaysTarget)
     }
 
     // MARK: Categories
@@ -176,7 +189,8 @@ public enum InsightsEngine: Sendable {
     /// 28 days a single "dormant" note is returned.
     public static func calmObservations(sessions: [LabSession], dailyTargetSeconds: TimeInterval,
                                         weeklyTargetSeconds: TimeInterval, now: Date = Date(),
-                                        calendar: Calendar = .current) -> [CalmObservation] {
+                                        calendar: Calendar = .current,
+                                        weeklyFocusDaysTarget: Int = 5) -> [CalmObservation] {
         let recorded = sessions.filter { $0.duration(asOf: now) > 0 }
         guard !recorded.isEmpty else {
             return [CalmObservation(id: "starter", title: "从第一次记录开始",
@@ -208,7 +222,8 @@ public enum InsightsEngine: Sendable {
         }
 
         // Weekly pace vs the same point last week.
-        let week = weeklyProgress(sessions: recorded, weeklyTargetSeconds: weeklyTargetSeconds, now: now, calendar: calendar)
+        let week = weeklyProgress(sessions: recorded, weeklyTargetSeconds: weeklyTargetSeconds, now: now, calendar: calendar,
+                                  weeklyFocusDaysTarget: weeklyFocusDaysTarget)
         let lastWeekStart = weekInterval(containing: week.weekStart.addingTimeInterval(-1), calendar: calendar).start
         let lastWeekSamePoint = calendar.date(byAdding: .day, value: -7, to: now) ?? now.addingTimeInterval(-7 * 86_400)
         let samePeriod = secondsInRange(sessions: recorded, from: lastWeekStart, to: lastWeekSamePoint, now: now)
@@ -287,6 +302,9 @@ public enum InsightsEngine: Sendable {
             detail = "上周同期暂无记录。"
         }
         detail += goal
+        detail += week.remainingFocusDays == 0
+            ? "专注日 \(week.activeDays)/\(week.weeklyFocusDaysTarget) 天，本周节奏已达成，可以从容休息。"
+            : "专注日 \(week.activeDays)/\(week.weeklyFocusDaysTarget) 天，不必着急，慢慢来。"
         return CalmObservation(id: "weekly-pace", title: "本周已投入 \(DurationFormatter.humanReadable(week.totalSeconds))",
                                detail: detail, symbolName: "calendar")
     }

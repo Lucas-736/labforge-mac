@@ -61,6 +61,8 @@ struct HistoryView: View {
         }
         .onAppear(perform: consumeBackfill)
         .onChange(of: viewModel.pendingBackfillDate) { _, _ in consumeBackfill() }
+        .onAppear(perform: consumeEditRequest)
+        .onChange(of: viewModel.pendingSessionEdit) { _, _ in consumeEditRequest() }
         .sheet(item: $editorMode) { mode in
             SessionEditorSheet(mode: mode, initialCategory: viewModel.activeCategory)
                 .environment(viewModel)
@@ -78,6 +80,17 @@ struct HistoryView: View {
     private func consumeBackfill() {
         guard let date = viewModel.consumePendingBackfill() else { return }
         editorMode = .create(initialDate: date)
+    }
+
+    /// "微调结束时间" / "手动改时间" from the runaway guard banners.
+    private func consumeEditRequest() {
+        guard let req = viewModel.consumePendingSessionEdit(),
+              let session = viewModel.data.sessions.first(where: { $0.id == req.sessionID }) else { return }
+        if let suggestedEnd = req.suggestedEnd, session.isActive {
+            editorMode = .closeAndEdit(session, suggestedEnd: suggestedEnd)
+        } else {
+            editorMode = .edit(session)
+        }
     }
 
     private var categoryFilterRow: some View {
@@ -268,11 +281,14 @@ struct SessionEditorSheet: View {
         /// `initialDate` pre-populates start / end on that calendar day (heatmap click-to-backfill).
         case create(initialDate: Date?)
         case edit(LabSession)
+        /// Closes an active session at a user-adjusted end time only when Save is confirmed.
+        case closeAndEdit(LabSession, suggestedEnd: Date)
 
         var id: String {
             switch self {
             case .create(let date): return "create-\(date.map { String($0.timeIntervalSince1970) } ?? "now")"
-            case .edit(let s): return s.id.uuidString
+            case .edit(let s): return "edit-\(s.id.uuidString)"
+            case .closeAndEdit(let s, _): return "close-\(s.id.uuidString)"
             }
         }
     }
@@ -301,6 +317,12 @@ struct SessionEditorSheet: View {
         case .edit(let s):
             _start = State(initialValue: s.startTime)
             _end = State(initialValue: s.endTime ?? Date())
+            _goal = State(initialValue: s.goal)
+            _notes = State(initialValue: s.notes)
+            _category = State(initialValue: s.category)
+        case .closeAndEdit(let s, let suggestedEnd):
+            _start = State(initialValue: s.startTime)
+            _end = State(initialValue: suggestedEnd)
             _goal = State(initialValue: s.goal)
             _notes = State(initialValue: s.notes)
             _category = State(initialValue: s.category)
@@ -418,18 +440,27 @@ struct SessionEditorSheet: View {
     }
 
     private var modeEyebrow: String {
-        if case .create = mode { return "Manual Entry" }
-        return "Edit Session"
+        switch mode {
+        case .create: return "Manual Entry"
+        case .edit: return "Edit Session"
+        case .closeAndEdit: return "Finish Session"
+        }
     }
 
     private var modeTitle: String {
-        if case .create = mode { return "手动补卡" }
-        return "编辑实验记录"
+        switch mode {
+        case .create: return "手动补卡"
+        case .edit: return "编辑实验记录"
+        case .closeAndEdit: return "调整结束时间并收工"
+        }
     }
 
     private var saveTitle: String {
-        if case .create = mode { return "保存补卡" }
-        return "保存修改"
+        switch mode {
+        case .create: return "保存补卡"
+        case .edit: return "保存修改"
+        case .closeAndEdit: return "确认收工"
+        }
     }
 
     private func field<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
@@ -451,6 +482,9 @@ struct SessionEditorSheet: View {
             case .edit(let s):
                 try viewModel.updateSession(id: s.id, start: start, end: s.isActive ? nil : end, goal: goal, notes: notes,
                                             category: category)
+            case .closeAndEdit(let s, _):
+                try viewModel.closeAndUpdateSession(id: s.id, start: start, end: end, goal: goal, notes: notes,
+                                                    category: category)
             }
             dismiss()
         } catch {

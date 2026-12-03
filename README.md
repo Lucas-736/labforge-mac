@@ -10,9 +10,9 @@
 ## Highlights ✦
 
 - **巅峰 4 小时 & 15 分钟低阻力起步** — 默认每日 4 小时深度专注（4 格能量进度）与每周 5 个专注日节奏；支持 `15m 起步 / 25m 番茄 / 45m 深度 / 自由` 模式、顶部菜单栏实时倒计时、到点顺手继续或休息 5 分钟，以及 15 分钟空档微行动。
-- **每日计划与艾森豪矩阵** — 独立「计划与矩阵」视图，按 Q1–Q4 四象限记录与分流事项，支持最多 3 条「小结果」子步骤与 3 个自然时间盒子（清醒高峰 / 平稳执行 / 晚间轻缓）；每天锁定最多 3 件核心正事，完成全部核心正事或达到每日目标（默认 4 小时）即触发「今日已赢，安心去玩」无负罪感收工态，并支持晚间写下「明天醒来第一件 15 分钟小事」。
+- **每日计划、艾森豪矩阵与长任务拆解** — 独立「计划与矩阵」视图，按 Q1–Q4 四象限记录与分流事项，支持 3 个自然时间盒子（清醒高峰 / 平稳执行 / 晚间轻缓）；长任务支持按总时长与单轮专注块一键拆解（如 `2h → 45m + 45m + 30m`，最多 6 轮）、逐轮开跑并实时累计任务进度；每天锁定最多 3 件核心正事，完成全部核心正事或达到每日目标（默认 4 小时）即触发「今日已赢，安心去玩」无负罪感收工态，并支持晚间写下「明天醒来第一件 15 分钟小事」。
 - **全局闪念便条 & 温和专注守卫** — 免辅助功能权限的双全局快捷键：`⌃⌥⌘L` 打卡/收工，`⌃⌥⌘N` 随时弹出暖色闪念速记浮窗；闪念可一键转入艾森豪矩阵、今日正事或科研日志。专注倒计时期间可选开启零权限「专注守卫」，切入自选分心 App 时温和提醒，绝不强杀进程。
-- **菜单栏打卡** — 一键开始或结束计时，可选完整、极简或纯图标模式。支持可选的 macOS 系统提示音，长时间休眠后可保留完整计时，也可按休眠时刻收工。
+- **菜单栏打卡与防忘关保护** — 一键开始或结束计时，可选完整、极简或纯图标模式。支持可选的 macOS 系统提示音与三层零权限「防忘关计时保护」（倒计时 15 分钟无人响应自动按到点时刻收工、休眠/熄屏/键鼠空闲恢复提示，以及跨午夜或超单段上限的自动兜底），菜单栏与首页均可一键按离开时刻收工或微调时间。
 - **默认仅驻留菜单栏** — 应用以 `LSUIElement` 方式启动，默认隐藏程序坞（Dock）图标，只在顶部菜单栏常驻；关闭主窗口后安静留在菜单栏，随时从菜单栏打开主仪表盘。可在「设置 → 菜单栏、快捷键与提示音」中重新开启 Dock 图标。
 - **研究者档案** — 在侧栏、首页或设置中编辑姓名、实验室与研究方向，用于个人问候和日报署名。填写目标时可复用近期目标。
 - **科研分类与洞察** — 实验炼丹、文献研读、论文写作、代码分析和组会讨论共五类，支持按分类筛选历史记录。可设置周目标，查看近 28 天分类分布、常用时段和周进度。
@@ -29,13 +29,13 @@ Pure SwiftPM — zero Xcode dependency:
 Package.swift (swift-tools-version: 6.0, platforms: [.macOS(.v14)])
 ├── LabForgeCore          — pure Foundation domain layer: Sendable models,
 │                           focus models (`FocusModels`), engines (streak / rank / badge / heatmap /
-│                           quotes / insights / `TaskPlanningEngine`),
+│                           quotes / insights / `TaskPlanningEngine` / `RunawaySessionGuard`),
 │                           JSON persistence and CSV export.
 ├── LabForge              — SwiftUI + AppKit app: Window + MenuBarExtra,
 │                           Claude Design System, Canvas spark animation,
 │                           ImageRenderer report card, notifications,
 │                           `PlanAndMatrixView` (plan & Eisenhower matrix),
-│                           `FocusGuardService`, `QuickCapturePanelController`.
+│                           `FocusGuardService`, `IdleMonitorService`, `QuickCapturePanelController`.
 └── LabForgeCoreTests     — unit tests for every core engine (swift test).
 ```
 
@@ -67,7 +67,7 @@ swift build -c release
 ./scripts/build-app.sh                 # build + package (runs tests first)
 ./scripts/build-app.sh --install       # …and install to /Applications/LabForge.app
 ./scripts/build-app.sh --skip-tests    # skip the unit-test stage
-./scripts/build-app.sh --version 1.2.0 --build-number 3
+./scripts/build-app.sh --version 1.2.0 --build-number 5
 ```
 
 The pipeline packages the architecture of the machine running SwiftPM.

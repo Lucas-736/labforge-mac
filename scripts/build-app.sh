@@ -19,7 +19,7 @@ set -euo pipefail
 
 # --- Defaults ---------------------------------------------------------------
 VERSION="1.2.0"
-BUILD_NUMBER="3"
+BUILD_NUMBER="5"
 INSTALL=0
 SKIP_TESTS=0
 

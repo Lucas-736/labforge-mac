@@ -45,12 +45,23 @@ private struct RunningSessionIdentity: Equatable {
     }
 }
 
-/// Published after the Mac wakes from a long sleep while a session was running.
+/// Published when a running session looks forgotten: after a long sleep / screen sleep / no input,
+/// across midnight, or past the continuous-session cap. `sleepStart` is the suggested end.
 struct SleepRecoveryPrompt: Identifiable, Equatable {
     let id = UUID()
     let sleepStart: Date
     fileprivate let session: RunningSessionIdentity
     let awaySeconds: TimeInterval
+    let reason: RunawaySessionGuard.RecoveryReason
+}
+
+/// Shown after the runaway guard quietly closed a forgotten session.
+struct AutoClosedSessionNotice: Identifiable, Equatable {
+    let id = UUID()
+    let sessionID: UUID
+    let startTime: Date
+    let endTime: Date
+    let reason: RunawaySessionGuard.AutoCloseReason
 }
 
 /// Shown when a countdown focus block reaches its planned length. The session keeps running
@@ -60,6 +71,9 @@ struct FocusCompletionPrompt: Identifiable, Equatable {
     let plannedMinutes: Int
     let taskID: UUID?
     let taskTitle: String?
+    /// Set when the block was one round/substep of a split task.
+    let substepID: UUID?
+    let substepTitle: String?
     let reachedAt: Date
 }
 
@@ -94,6 +108,15 @@ final class LabForgeViewModel {
     private(set) var pendingSleepRecovery: SleepRecoveryPrompt?
     /// Set by heatmap click-to-backfill; consumed by `HistoryView`.
     private(set) var pendingBackfillDate: Date?
+    /// Set by "微调结束时间" / "手动改时间"; consumed by `HistoryView` to open the session editor.
+    /// When `suggestedEnd` is non-nil, the session is still running and will only be closed if the user confirms Save.
+    struct PendingSessionEdit: Equatable {
+        let sessionID: UUID
+        let suggestedEnd: Date?
+    }
+    private(set) var pendingSessionEdit: PendingSessionEdit?
+    /// Calm notice after the runaway guard auto-closed a forgotten session.
+    private(set) var autoClosedNotice: AutoClosedSessionNotice?
     /// Category used by the next check-in when no session is running.
     private var nextCategory: SessionCategory = .default
 
@@ -106,6 +129,8 @@ final class LabForgeViewModel {
     private(set) var activePlannedMinutes: Int?
     /// The task the running session is focused on, if any.
     private(set) var activeFocusTaskID: UUID?
+    /// The substep (round) of `activeFocusTaskID` being worked on, persisted on `LabSession.focusSubstepID`.
+    private(set) var activeFocusSubstepID: UUID?
     private(set) var focusCompletionPrompt: FocusCompletionPrompt?
     /// Optional 5-minute break after a focus block (never recorded as a session).
     private(set) var restEnd: Date?
@@ -128,7 +153,14 @@ final class LabForgeViewModel {
     @ObservationIgnored private var focusSessionID: UUID?
     /// Installed by the app delegate: brings the dashboard window forward (opening it if needed).
     @ObservationIgnored var showDashboardHandler: (@MainActor () -> Void)?
-    @ObservationIgnored private var sleepStart: (date: Date, elapsed: ContinuousClock.Instant, session: RunningSessionIdentity)?
+    /// When the Mac or its screens went to sleep during the running session (earliest wins).
+    @ObservationIgnored private var awayMark: (date: Date, reason: RunawaySessionGuard.RecoveryReason, session: RunningSessionIdentity)?
+    /// Last known keyboard / mouse activity of the running session (mirrored to `UserDefaults`).
+    @ObservationIgnored private var lastActive: (sessionID: UUID, date: Date)?
+    @ObservationIgnored private var lastActiveWrittenAt: Date?
+    @ObservationIgnored private var lastGuardEvaluation: Date?
+    /// The user chose "保留全部计时" for this session's overnight / cap prompt on this day.
+    @ObservationIgnored private var dismissedOvernightOrCapKey: (sessionID: UUID, dayKey: String)?
     @ObservationIgnored private var tickTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var pendingSaveTask: Task<Void, Never>?
@@ -174,11 +206,12 @@ final class LabForgeViewModel {
         self.selectedTimerMode = openEnded ? .openEnded : data.settings.defaultFocusMode
         self.dismissedWakePromptDayKey = defaults.string(forKey: Self.dismissedWakeKey)
         self.dismissedFirstStepDateKey = defaults.string(forKey: Self.dismissedFirstStepKey)
+        self.lastActive = Self.loadLastActive(defaults)
 
         applyAppKitAppearance()
         installObservers()
         reconcileFocusState()
-        evaluateTimers()
+        evaluateTimers(forceGuard: true)
         updateTicker()
         refreshServiceStatuses()
         if let startupMessage { show(startupMessage) }
@@ -236,28 +269,27 @@ final class LabForgeViewModel {
         tickTask?.cancel()
         tickTask = nil
         refreshNow()
-        evaluateTimers()
+        evaluateTimers(forceGuard: true)
         updateTicker()
     }
 
     private func tick() {
+        let previousDay = lastDayKey
         refreshNow()
-        evaluateTimers()
+        evaluateTimers(forceGuard: lastDayKey != previousDay)
     }
 
-    /// Wall-clock checks for countdown completion and break end (sleep-safe).
-    private func evaluateTimers() {
+    /// Wall-clock checks for the runaway guard, countdown completion and break end (sleep-safe).
+    /// - Parameter forceGuard: run the runaway guard now instead of at most every 15 seconds.
+    private func evaluateTimers(forceGuard: Bool = false) {
         guard !isShutDown else { return }
         let date = Date()
+        if isActive {
+            let countdownReached = activeCountdownEnd.map { date >= $0 } ?? false
+            let due = lastGuardEvaluation.map { date.timeIntervalSince($0) >= Self.guardInterval || $0 > date } ?? true
+            if forceGuard || countdownReached || due { evaluateRunawayGuard(at: date) }
+        }
         if isActive, let end = activeCountdownEnd, date >= end, focusCompletionPrompt == nil {
-            // If the Mac slept before the countdown deadline and the sleep exceeded the prompt
-            // threshold, populate or wait for sleep recovery before declaring completion.
-            if let pending = sleepStart, pending.date < end,
-               let active = data.activeSession, pending.session == RunningSessionIdentity(active),
-               data.settings.sleepPromptEnabled,
-               pending.elapsed.duration(to: ContinuousClock.now) >= .seconds(data.settings.sleepPromptThresholdMinutes * 60) {
-                handleDidWake()
-            }
             if let recovery = pendingSleepRecovery, recovery.sleepStart < end {
                 // Defer completion until the user decides whether to keep the sleep time.
             } else {
@@ -275,15 +307,14 @@ final class LabForgeViewModel {
     private func completeCountdown(reachedAt end: Date) {
         let minutes = activePlannedMinutes ?? max(1, Int((end.timeIntervalSince(activeSession?.startTime ?? end) / 60).rounded()))
         let task = activeFocusTaskID.flatMap { id in data.tasks.first { $0.id == id } }
+        let substep = activeFocusSubstepID.flatMap { id in task?.substeps.first { $0.id == id } }
         activeCountdownEnd = nil
-        if let active = data.activeSession, let i = data.sessions.firstIndex(where: { $0.id == active.id }),
-           data.sessions[i].plannedCountdownEnd != nil {
-            data.sessions[i].plannedCountdownEnd = nil
-            data.sessions[i].updatedAt = Date()
-            scheduleSave()
-        }
+        // Keep `plannedCountdownEnd` persisted on disk while the completion prompt awaits user action,
+        // so relaunching during the 15-minute grace window preserves both the prompt and auto-close.
+        // It is cleared in `continueAfterCountdown()` or when the session closes.
         focusCompletionPrompt = FocusCompletionPrompt(plannedMinutes: minutes, taskID: task?.id,
-                                                      taskTitle: task?.trimmedTitle, reachedAt: end)
+                                                      taskTitle: task?.trimmedTitle, substepID: substep?.id,
+                                                      substepTitle: substep?.title, reachedAt: end)
         playChime()
         syncFocusGuard()
         let service = notificationService
@@ -322,9 +353,21 @@ final class LabForgeViewModel {
                                                                 object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.isShutDown else { return }
-                self.refreshNow()
                 self.handleDidWake()
-                self.restartTicker()
+            }
+        }))
+        observerTokens.append((workspace, workspace.addObserver(forName: NSWorkspace.screensDidSleepNotification,
+                                                                object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isShutDown else { return }
+                self.handleScreensDidSleep()
+            }
+        }))
+        observerTokens.append((workspace, workspace.addObserver(forName: NSWorkspace.screensDidWakeNotification,
+                                                                object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isShutDown else { return }
+                self.handleDidWake()
             }
         }))
         let center = NotificationCenter.default
@@ -584,30 +627,50 @@ final class LabForgeViewModel {
         return data.tasks.first { $0.id == id }
     }
 
+    /// The substep (round) the running session is focused on.
+    var activeFocusSubstep: TaskSubstep? {
+        guard let id = activeFocusSubstepID else { return nil }
+        return activeFocusTask?.substeps.first { $0.id == id }
+    }
+
     /// One-click start. While a session is running this cleanly ends it and starts the new one.
-    /// - A task sets the goal, category and (unless `mode` is given) its suggested countdown.
-    func startFocus(mode: FocusTimerMode? = nil, task: TaskItem? = nil, category: SessionCategory? = nil,
-                    goalOverride: String? = nil) {
+    /// - A task sets the goal, category and (unless `mode` is given) its countdown. Without an explicit
+    ///   `substep`, a split task automatically focuses its next unfinished round with that round's minutes.
+    func startFocus(mode: FocusTimerMode? = nil, task: TaskItem? = nil, substep: TaskSubstep? = nil,
+                    category: SessionCategory? = nil, goalOverride: String? = nil) {
         guard !isShutDown else { return }
+        // Resolve against the latest stored copy so a stale row value never focuses a finished step.
+        let task = task.map { t in data.tasks.first { $0.id == t.id } ?? t }
+        let target: (substep: TaskSubstep?, minutes: Int)? = task.map { t in
+            if let substep {
+                let current = t.substeps.first { $0.id == substep.id } ?? substep
+                return (current, current.estimatedMinutes ?? t.suggestedMinutes)
+            }
+            return TaskPlanningEngine.nextFocusTarget(for: t)
+        }
         if isActive {
             guard endActiveSession(feedback: nil) else { return }
         }
-        let resolvedMode = (mode ?? task.map { .countdown(clamping: $0.suggestedMinutes) } ?? selectedTimerMode).normalized
+        let focusSubstep = target?.substep
+        let resolvedMode = (mode ?? target.map { .countdown(clamping: $0.minutes) } ?? selectedTimerMode).normalized
         let start = Date()
         let dayGoal = (data.dailyGoals[CalendarDayHelper.dateKey(for: start, calendar: calendar)] ?? "")
-        let goal = (goalOverride ?? task?.trimmedTitle ?? dayGoal).trimmingCharacters(in: .whitespacesAndNewlines)
+        let taskGoal = task.map { t in focusSubstep.map { "\(t.trimmedTitle) · \($0.title)" } ?? t.trimmedTitle }
+        let goal = (goalOverride ?? taskGoal ?? dayGoal).trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedCategory = category ?? task?.category ?? nextCategory
         let countdownEnd = resolvedMode.durationSeconds.map { start.addingTimeInterval($0) }
         let session = LabSession(startTime: start, goal: goal, category: resolvedCategory,
                                  plannedFocusMinutes: resolvedMode.minutes,
                                  plannedCountdownEnd: countdownEnd,
-                                 focusTaskID: task?.id)
+                                 focusTaskID: task?.id,
+                                 focusSubstepID: focusSubstep?.id)
         var candidate = data
         candidate.sessions.append(session)
         guard saveSessionChange(candidate) else { return }
         nextCategory = resolvedCategory
         focusSessionID = session.id
         activeFocusTaskID = task?.id
+        activeFocusSubstepID = focusSubstep?.id
         activePlannedMinutes = resolvedMode.minutes
         activeCountdownEnd = countdownEnd
         focusCompletionPrompt = nil
@@ -617,7 +680,9 @@ final class LabForgeViewModel {
         playChime()
         celebration = CelebrationTrigger(kind: .checkIn)
         if let minutes = resolvedMode.minutes {
-            if let title = task?.trimmedTitle, !title.isEmpty {
+            if let step = focusSubstep, let title = task?.trimmedTitle, !title.isEmpty {
+                show("开始「\(title)」的「\(step.title)」· \(minutes) 分钟。只推这一轮。", .success)
+            } else if let title = task?.trimmedTitle, !title.isEmpty {
                 show("开始专注「\(title)」· \(minutes) 分钟。只管眼前这一件。", .success)
             } else {
                 show("专注 \(minutes) 分钟开始。开始本身就是胜利。", .success)
@@ -631,22 +696,33 @@ final class LabForgeViewModel {
     func continueAfterCountdown() {
         guard focusCompletionPrompt != nil else { return }
         focusCompletionPrompt = nil
+        activeCountdownEnd = nil
+        if let active = data.activeSession, let i = data.sessions.firstIndex(where: { $0.id == active.id }),
+           data.sessions[i].plannedCountdownEnd != nil {
+            data.sessions[i].plannedCountdownEnd = nil
+            data.sessions[i].updatedAt = Date()
+            scheduleSave()
+        }
         show("顺手继续，状态正好就别停。", .info)
     }
 
-    /// Ends the session (optionally completing its task) and starts a 5-minute break.
-    func finishAndStartRest(completeActiveTask: Bool = false) {
-        guard finishFocusSession(completeActiveTask: completeActiveTask, feedback: nil) else { return }
+    /// Ends the session (optionally completing its task or just the active substep) and starts a 5-minute break.
+    func finishAndStartRest(completeActiveTask: Bool = false, completeActiveSubstep: Bool = false) {
+        let restMessage = "收工，休息 5 分钟。起身喝口水、看看远处。"
+        guard finishFocusSession(completeActiveTask: completeActiveTask, completeActiveSubstep: completeActiveSubstep,
+                                 feedback: nil, roundToastSuffix: "休息 5 分钟再推下一轮。") else { return }
         restEnd = Date().addingTimeInterval(5 * 60)
         restartTicker()
         playChime()
         celebration = CelebrationTrigger(kind: .checkOut)
-        show("收工，休息 5 分钟。起身喝口水、看看远处。", .success)
+        // A finished round shows its own "next round" toast; everything else gets the rest reminder.
+        if !completeActiveSubstep { show(restMessage, .success) }
     }
 
-    /// Ends the session (optionally completing its task) and dismisses the prompt.
-    func finishFocusSession(completeActiveTask: Bool = false) {
-        finishFocusSession(completeActiveTask: completeActiveTask, feedback: .default)
+    /// Ends the session (optionally completing its task or just the active substep) and dismisses the prompt.
+    func finishFocusSession(completeActiveTask: Bool = false, completeActiveSubstep: Bool = false) {
+        finishFocusSession(completeActiveTask: completeActiveTask, completeActiveSubstep: completeActiveSubstep,
+                           feedback: .default, roundToastSuffix: "下一轮随时开始。")
     }
 
     func skipRest() {
@@ -658,12 +734,20 @@ final class LabForgeViewModel {
     private enum EndFeedback { case `default` }
 
     @discardableResult
-    private func finishFocusSession(completeActiveTask: Bool, feedback: EndFeedback?) -> Bool {
+    private func finishFocusSession(completeActiveTask: Bool, completeActiveSubstep: Bool,
+                                    feedback: EndFeedback?, roundToastSuffix: String) -> Bool {
         let taskID = activeFocusTaskID
+        let substepID = activeFocusSubstepID
         focusCompletionPrompt = nil
         guard isActive else { return false }
         guard endActiveSession(feedback: feedback) else { return false }
-        if completeActiveTask, let taskID { setTaskCompleted(id: taskID, true) }
+        if completeActiveTask, let taskID {
+            setTaskCompleted(id: taskID, true)
+        } else if completeActiveSubstep, let taskID, let substepID {
+            completeSubstepAfterFocus(taskID: taskID, substepID: substepID, toastSuffix: roundToastSuffix)
+        } else if completeActiveSubstep, let taskID {
+            setTaskCompleted(id: taskID, true)
+        }
         return true
     }
 
@@ -693,6 +777,7 @@ final class LabForgeViewModel {
         activeCountdownEnd = nil
         activePlannedMinutes = nil
         activeFocusTaskID = nil
+        activeFocusSubstepID = nil
         focusCompletionPrompt = nil
         syncFocusGuard()
     }
@@ -707,12 +792,22 @@ final class LabForgeViewModel {
         let sessionChanged = focusSessionID != active.id
         focusSessionID = active.id
         activeFocusTaskID = active.focusTaskID
+        activeFocusSubstepID = active.focusTaskID == nil ? nil : active.focusSubstepID
         activePlannedMinutes = active.plannedFocusMinutes
-        activeCountdownEnd = active.plannedCountdownEnd
         if sessionChanged {
             focusCompletionPrompt = nil
-        } else if let end = activeCountdownEnd, end > Date() {
-            focusCompletionPrompt = nil
+            activeCountdownEnd = active.plannedCountdownEnd
+        } else if let end = active.plannedCountdownEnd {
+            if end > Date() {
+                focusCompletionPrompt = nil
+                activeCountdownEnd = end
+            } else if focusCompletionPrompt != nil {
+                activeCountdownEnd = nil
+            } else {
+                activeCountdownEnd = end
+            }
+        } else {
+            activeCountdownEnd = nil
         }
         syncFocusGuard()
     }
@@ -879,6 +974,45 @@ final class LabForgeViewModel {
     func consumePendingBackfill() -> Date? {
         defer { pendingBackfillDate = nil }
         return pendingBackfillDate
+    }
+
+    /// Closes a currently running session with an edited end time in one atomic save (used when
+    /// confirming "手动改时间" from a recovery banner; cancelling the sheet leaves the session running).
+    func closeAndUpdateSession(id: UUID, start: Date, end: Date, goal: String, notes: String,
+                               category: SessionCategory? = nil) throws {
+        guard let i = data.sessions.firstIndex(where: { $0.id == id }) else { throw SessionEditError.notFound }
+        if let error = Self.validate(start: start, end: end) { throw error }
+        try store.validateSession(startTime: start, endTime: end)
+        var candidate = data
+        candidate.sessions[i].startTime = start
+        candidate.sessions[i].endTime = end
+        candidate.sessions[i].plannedCountdownEnd = nil
+        candidate.sessions[i].goal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        candidate.sessions[i].notes = notes
+        if let category { candidate.sessions[i].category = category }
+        candidate.sessions[i].updatedAt = Date()
+        candidate.sessions.sort { $0.startTime < $1.startTime }
+        try commit(candidate)
+        pendingSleepRecovery = nil
+        awayMark = nil
+        restartTicker()
+        show("已按 \(Self.timeString(end)) 收工，记录 \(DurationFormatter.humanReadable(end.timeIntervalSince(start)))。", .success)
+    }
+
+    /// Opens the session editor for `id` in History (bringing the dashboard forward).
+    func requestEditSession(id: UUID, suggestedEnd: Date? = nil) {
+        guard data.sessions.contains(where: { $0.id == id }) else {
+            show(SessionEditError.notFound.localizedDescription, .info)
+            return
+        }
+        pendingSessionEdit = PendingSessionEdit(sessionID: id, suggestedEnd: suggestedEnd)
+        openDashboard(tab: .history)
+    }
+
+    /// Returns and clears the pending session edit request.
+    func consumePendingSessionEdit() -> PendingSessionEdit? {
+        defer { pendingSessionEdit = nil }
+        return pendingSessionEdit
     }
 
     func deleteSession(id: UUID) {
@@ -1096,71 +1230,289 @@ final class LabForgeViewModel {
         return "未能注册 \(label)，可能与其他应用的快捷键冲突"
     }
 
-    // MARK: Sleep recovery
+    // MARK: Sleep recovery & runaway session guard
 
     var sleepPromptThresholdMinutes: Int {
         get { data.settings.sleepPromptThresholdMinutes }
         set {
             guard updateSettings({ $0.sleepPromptThresholdMinutes = newValue }) else { return }
-            if !data.settings.sleepPromptEnabled {
+            if !data.settings.sleepPromptEnabled, let reason = pendingSleepRecovery?.reason,
+               [.sleep, .screenSleep, .idle].contains(reason) {
                 pendingSleepRecovery = nil
-                sleepStart = nil
             }
+            evaluateTimers(forceGuard: true)
         }
     }
 
+    var autoStopUnattendedEnabled: Bool {
+        get { data.settings.autoStopUnattendedEnabled }
+        set {
+            guard updateSettings({ $0.autoStopUnattendedEnabled = newValue }) else { return }
+            evaluateTimers(forceGuard: true)
+        }
+    }
+
+    var maxSessionHours: Int {
+        get { data.settings.maxSessionHours }
+        set {
+            guard updateSettings({ $0.maxSessionHours = newValue }) else { return }
+            if data.settings.maxSessionHours == 0, pendingSleepRecovery?.reason == .maxDurationActive {
+                pendingSleepRecovery = nil
+            }
+            evaluateTimers(forceGuard: true)
+        }
+    }
+
+    private static let guardInterval: TimeInterval = 15
+    private static let lastActiveWriteInterval: TimeInterval = 30
+    static let lastActiveKey = "LabForge.lastActiveAt"
+
     private func handleWillSleep() {
-        sleepStart = nil
-        guard data.settings.sleepPromptEnabled, let active = data.activeSession else { return }
+        markAway(reason: .sleep)
+    }
+
+    private func handleScreensDidSleep() {
+        markAway(reason: .screenSleep)
+    }
+
+    /// Remembers when the user left (earliest of sleep / screen sleep) and the last real input.
+    private func markAway(reason: RunawaySessionGuard.RecoveryReason) {
+        guard let active = data.activeSession else {
+            awayMark = nil
+            return
+        }
         let date = Date()
         guard date > active.startTime else { return }
-        sleepStart = (date, ContinuousClock.now, RunningSessionIdentity(active))
+        let identity = RunningSessionIdentity(active)
+        if let mark = awayMark, mark.session == identity, mark.date <= date {
+            // Keep the earliest departure (screens usually sleep before the system does).
+        } else {
+            awayMark = (date, reason, identity)
+        }
+        let idle = IdleMonitorService.systemIdleSeconds()
+        recordLastActive(max(active.startTime, date.addingTimeInterval(-idle)), for: active.id, force: true)
     }
 
+    /// Evaluates the guard immediately on wake / screen wake, then forgets the away mark.
     private func handleDidWake() {
-        defer { sleepStart = nil }
-        guard let sleepStart, let active = data.activeSession,
-              sleepStart.session == RunningSessionIdentity(active),
-              data.settings.sleepPromptEnabled, now > sleepStart.date else { return }
-        let elapsed = sleepStart.elapsed.duration(to: ContinuousClock.now)
-        guard elapsed >= .seconds(data.settings.sleepPromptThresholdMinutes * 60) else { return }
-        pendingSleepRecovery = SleepRecoveryPrompt(sleepStart: sleepStart.date, session: sleepStart.session,
-                                                   awaySeconds: TimeInterval(elapsed.components.seconds))
+        refreshNow()
+        tickTask?.cancel()
+        tickTask = nil
+        evaluateTimers(forceGuard: true)
+        awayMark = nil
+        updateTicker()
     }
 
-    /// Keeps the full running time (including the sleep).
-    func keepSleepTime() {
-        guard pendingSleepRecovery != nil else { return }
+    /// Runs `RunawaySessionGuard` against the live session and applies its decision.
+    private func evaluateRunawayGuard(at date: Date) {
+        guard !isShutDown, let active = data.activeSession else { return }
+        lastGuardEvaluation = date
+        let identity = RunningSessionIdentity(active)
+        if let mark = awayMark, mark.session != identity { awayMark = nil }
+        let idle = IdleMonitorService.systemIdleSeconds()
+        let storedLastActive = lastActive.flatMap { $0.sessionID == active.id ? $0.date : nil }
+
+        // Use the in-memory countdown deadline (cleared on disk once the completion prompt shows).
+        var subject = active
+        if subject.plannedCountdownEnd == nil, let prompt = focusCompletionPrompt, focusSessionID == active.id {
+            subject.plannedCountdownEnd = prompt.reachedAt
+        }
+        // Only a live sleep / screen-sleep mark counts as active machine absence;
+        // an already-shown recovery banner is never recycled as ongoing sleep once the user is back.
+        let away: (date: Date, reason: RunawaySessionGuard.RecoveryReason)? = awayMark.map { ($0.date, $0.reason) }
+        let dayKey = CalendarDayHelper.dateKey(for: date, calendar: calendar)
+        let dismissed = dismissedOvernightOrCapKey.map { $0.sessionID == active.id && $0.dayKey == dayKey } ?? false
+
+        let action = RunawaySessionGuard.evaluate(
+            activeSession: subject, now: date, lastActiveAt: storedLastActive,
+            awayStart: away?.date, awayReason: away?.reason, idleSeconds: idle,
+            thresholdMinutes: data.settings.sleepPromptThresholdMinutes,
+            maxSessionHours: data.settings.maxSessionHours,
+            autoStopUnattendedEnabled: data.settings.autoStopUnattendedEnabled,
+            dismissedOvernightOrCap: dismissed, calendar: calendar)
+
+        switch action {
+        case .none:
+            break
+        case let .autoClose(endTime, reason):
+            autoClose(active, at: endTime, reason: reason)
+            return
+        case let .promptRecovery(awayStart, awaySeconds, reason):
+            if pendingSleepRecovery?.session != identity {
+                pendingSleepRecovery = SleepRecoveryPrompt(sleepStart: awayStart, session: identity,
+                                                           awaySeconds: awaySeconds, reason: reason)
+            }
+        }
+        // Record activity only after deciding, so a long gap is seen before it is overwritten.
+        if idle < 60 { recordLastActive(max(active.startTime, date.addingTimeInterval(-idle)), for: active.id, force: false) }
+    }
+
+    private func autoClose(_ active: LabSession, at proposedEnd: Date, reason: RunawaySessionGuard.AutoCloseReason) {
+        guard let i = data.sessions.firstIndex(where: { $0.id == active.id }) else { return }
+        let date = Date()
+        let end = min(max(proposedEnd, active.startTime), date)
+        var candidate = data
+        candidate.sessions[i].endTime = end
+        candidate.sessions[i].plannedCountdownEnd = nil
+        candidate.sessions[i].updatedAt = date
+        guard saveSessionChange(candidate) else { return }
+        nextCategory = active.category
+        clearFocusState()
         pendingSleepRecovery = nil
+        awayMark = nil
+        updateTicker()
+        autoClosedNotice = AutoClosedSessionNotice(sessionID: active.id, startTime: active.startTime,
+                                                   endTime: end, reason: reason)
+        let body = "\(Self.timeString(active.startTime))–\(Self.timeString(end)) · \(Self.autoCloseReasonText(reason))，"
+            + "已按 \(Self.timeString(end)) 收工，记录 \(DurationFormatter.humanReadable(end.timeIntervalSince(active.startTime)))。可随时微调。"
+        let service = notificationService
+        Task { await service.postGentleNudgeNotification(title: "LabForge · 已自动帮你收工", body: body) }
+    }
+
+    static func autoCloseReasonText(_ reason: RunawaySessionGuard.AutoCloseReason) -> String {
+        switch reason {
+        case .countdownUnattended: return "倒计时到点后一直没人操作"
+        case .overnightUnattended: return "离开电脑后计时跨过了午夜"
+        case .maxDurationExceeded: return "离开电脑后计时超过了单段上限"
+        }
+    }
+
+    func dismissAutoClosedNotice() {
+        autoClosedNotice = nil
+    }
+
+    /// Opens the editor for the auto-closed session so the end time can be fine-tuned.
+    func adjustAutoClosedSession() {
+        guard let notice = autoClosedNotice else { return }
+        autoClosedNotice = nil
+        requestEditSession(id: notice.sessionID)
+    }
+
+    /// Keeps the full running time (including the time away).
+    func keepSleepTime() {
+        guard let prompt = pendingSleepRecovery else { return }
+        rememberDismissal(of: prompt)
+        if let active = data.activeSession, prompt.session == RunningSessionIdentity(active) {
+            // The user is clearly here now; don't re-read the old gap as "unattended".
+            recordLastActive(Date(), for: active.id, force: true)
+        }
+        pendingSleepRecovery = nil
+        awayMark = nil
         show("已保留全部计时，继续专注。", .info)
         evaluateTimers()
     }
 
-    /// Closes the running session at the moment the Mac went to sleep.
-    func endSessionAtSleepStart() {
-        guard let prompt = pendingSleepRecovery else { return }
+    /// Closes the running session at the suggested departure moment (works for every recovery reason).
+    @discardableResult
+    func endSessionAtSleepStart() -> Bool {
+        guard let prompt = pendingSleepRecovery else { return false }
         let end = prompt.sleepStart
         guard let active = data.activeSession, prompt.session == RunningSessionIdentity(active),
               let i = data.sessions.firstIndex(where: { $0.id == active.id }),
               end > active.startTime, end <= Date() else {
             pendingSleepRecovery = nil
-            show("无法按休眠时刻结束这条记录。", .info)
-            return
+            show("无法按离开时刻结束这条记录。", .info)
+            return false
         }
         var candidate = data
         candidate.sessions[i].endTime = end
         candidate.sessions[i].plannedCountdownEnd = nil
         candidate.sessions[i].updatedAt = Date()
-        guard saveSessionChange(candidate) else { return }
+        guard saveSessionChange(candidate) else { return false }
         pendingSleepRecovery = nil
+        awayMark = nil
         nextCategory = active.category
         updateTicker()
-        show("已按休眠时刻 \(Self.timeString(end)) 收工，本次实验 \(DurationFormatter.humanReadable(end.timeIntervalSince(active.startTime)))。", .success)
+        show("已按离开时刻 \(Self.timeString(end)) 收工，本次实验 \(DurationFormatter.humanReadable(end.timeIntervalSince(active.startTime)))。", .success)
+        return true
+    }
+
+    /// "手动改时间": opens the editor pre-filled with the suggested end time without closing the
+    /// session early. Cancelling the editor keeps the session running untouched.
+    func endSessionAndEditFromRecovery() {
+        guard let prompt = pendingSleepRecovery, let active = data.activeSession,
+              prompt.session == RunningSessionIdentity(active) else {
+            pendingSleepRecovery = nil
+            return
+        }
+        let suggested = min(max(prompt.sleepStart, active.startTime.addingTimeInterval(60)), Date())
+        requestEditSession(id: active.id, suggestedEnd: suggested)
     }
 
     func dismissSleepRecovery() {
+        if let prompt = pendingSleepRecovery { rememberDismissal(of: prompt) }
         pendingSleepRecovery = nil
+        awayMark = nil
         evaluateTimers()
+    }
+
+    private func rememberDismissal(of prompt: SleepRecoveryPrompt) {
+        guard prompt.reason == .overnightActive || prompt.reason == .maxDurationActive,
+              let active = data.activeSession, prompt.session == RunningSessionIdentity(active) else { return }
+        dismissedOvernightOrCapKey = (active.id, todayKey)
+    }
+
+    /// Short reason-aware banner copy.
+    static func recoveryTitle(_ reason: RunawaySessionGuard.RecoveryReason) -> String {
+        switch reason {
+        case .sleep: return "电脑刚刚休眠过"
+        case .screenSleep: return "屏幕熄灭了一阵"
+        case .idle: return "好一会儿没有键鼠操作"
+        case .overnightActive: return "计时跨过了午夜"
+        case .maxDurationActive: return "这段计时已经很长了"
+        }
+    }
+
+    static func recoveryDetail(_ reason: RunawaySessionGuard.RecoveryReason, awayText: String, since: Date) -> String {
+        let time = timeString(since)
+        switch reason {
+        case .sleep: return "电脑休眠了 \(awayText)（自 \(time) 起），是不是忘了点结束？"
+        case .screenSleep: return "熄屏离开了 \(awayText)（自 \(time) 起），这段要算进来吗？"
+        case .idle: return "已经 \(awayText) 没有键鼠操作（自 \(time) 起），可能离开了电脑。"
+        case .overnightActive: return "这段计时从昨天一直延续到现在，建议按 \(time) 收工，也可以全部保留。"
+        case .maxDurationActive: return "已连续计时很久，可能忘了点结束。建议按 \(time) 收工，也可以全部保留。"
+        }
+    }
+
+    static func recoverySymbol(_ reason: RunawaySessionGuard.RecoveryReason) -> String {
+        switch reason {
+        case .sleep: return "moon.zzz"
+        case .screenSleep: return "display"
+        case .idle: return "hand.raised"
+        case .overnightActive: return "moon.stars"
+        case .maxDurationActive: return "hourglass"
+        }
+    }
+
+    static func awayText(_ seconds: TimeInterval) -> String {
+        let minutes = seconds.isFinite ? max(0, Int(seconds / 60)) : 0
+        let h = minutes / 60, m = minutes % 60
+        return h > 0 ? "\(h) 小时 \(m) 分钟" : "\(m) 分钟"
+    }
+
+    // MARK: Last-active persistence
+
+    private func recordLastActive(_ date: Date, for sessionID: UUID, force: Bool) {
+        if let current = lastActive, current.sessionID == sessionID, current.date >= date { return }
+        lastActive = (sessionID, date)
+        let wall = Date()
+        guard force || (lastActiveWrittenAt.map { wall.timeIntervalSince($0) >= Self.lastActiveWriteInterval || $0 > wall } ?? true) else { return }
+        lastActiveWrittenAt = wall
+        UserDefaults.standard.set(["sessionID": sessionID.uuidString, "date": date.timeIntervalSince1970],
+                                  forKey: Self.lastActiveKey)
+    }
+
+    private func clearLastActive() {
+        lastActive = nil
+        lastActiveWrittenAt = nil
+        UserDefaults.standard.removeObject(forKey: Self.lastActiveKey)
+    }
+
+    private static func loadLastActive(_ defaults: UserDefaults) -> (sessionID: UUID, date: Date)? {
+        guard let dict = defaults.dictionary(forKey: lastActiveKey),
+              let raw = dict["sessionID"] as? String, let id = UUID(uuidString: raw),
+              let seconds = dict["date"] as? Double, seconds.isFinite else { return nil }
+        return (id, Date(timeIntervalSince1970: seconds))
     }
 
     // MARK: Reminder
@@ -1384,7 +1736,7 @@ final class LabForgeViewModel {
         restartTicker()
         if replace {
             pendingSleepRecovery = nil
-            sleepStart = nil
+            awayMark = nil
             nextCategory = data.activeSession?.category
                 ?? data.sessions.max { $0.startTime < $1.startTime }?.category ?? .default
             applyAppKitAppearance()
@@ -1485,8 +1837,9 @@ final class LabForgeViewModel {
         pendingSaveTask = nil
         if data.activeSession.map(RunningSessionIdentity.init) != candidate.activeSession.map(RunningSessionIdentity.init) {
             pendingSleepRecovery = nil
-            sleepStart = nil
+            awayMark = nil
         }
+        if let stored = lastActive, stored.sessionID != candidate.activeSession?.id { clearLastActive() }
         data = candidate
         reconcileFocusState()
     }

@@ -38,11 +38,12 @@ private func task(_ title: String, quadrant: EisenhowerQuadrant = .importantNotU
     }
 
     @Test func taskClampingAndResilientDecoding() throws {
-        var t = TaskItem(title: "写引言", suggestedMinutes: 1, substeps: (0..<5).map { TaskSubstep(title: "\($0)") })
+        #expect(TaskItem.maxSubsteps == 6)
+        var t = TaskItem(title: "写引言", suggestedMinutes: 1, substeps: (0..<9).map { TaskSubstep(title: "\($0)") })
         #expect(t.suggestedMinutes == 5 && t.substeps.count == TaskItem.maxSubsteps)
         t.suggestedMinutes = 999
         t.substeps.append(TaskSubstep(title: "extra"))
-        #expect(t.suggestedMinutes == 180 && t.substeps.count == 3)
+        #expect(t.suggestedMinutes == 180 && t.substeps.count == 6)
 
         let id = UUID()
         let partial = #"{"id":"\#(id.uuidString)","title":"跑 qPCR","quadrant":"future","timeBox":"nap","category":"unknown","substeps":[{"title":"配体系"}],"plannedDateKey":"  "}"#
@@ -487,5 +488,139 @@ private func task(_ title: String, quadrant: EisenhowerQuadrant = .importantNotU
         let legacyDecoded = try store.decodeImportedJSON(legacy)
         let legacySession = try #require(legacyDecoded.activeSession)
         #expect(legacySession.plannedFocusMinutes == nil && legacySession.plannedCountdownEnd == nil && legacySession.focusTaskID == nil)
+    }
+}
+
+// MARK: - Long-task breakdown
+
+@Suite struct LongTaskBreakdownTests {
+    private func minutes(_ total: Int, _ block: Int) -> [Int] {
+        TaskPlanningEngine.splitIntoBlocks(totalMinutes: total, blockMinutes: block).compactMap(\.estimatedMinutes)
+    }
+
+    @Test func splitsIntoCleanRounds() {
+        #expect(minutes(120, 45) == [45, 45, 30])
+        #expect(minutes(120, 30) == [30, 30, 30, 30])
+        #expect(minutes(120, 25) == [25, 25, 25, 25, 20])
+        #expect(minutes(90, 45) == [45, 45])
+        #expect(minutes(100, 45) == [45, 45, 10])
+        #expect(minutes(30, 45) == [30])
+    }
+
+    @Test func foldsTinyTailIntoLastRound() {
+        #expect(minutes(95, 45) == [45, 50])
+        #expect(minutes(15, 10) == [15])
+    }
+
+    @Test func overflowIsEvenlyCappedAtMaxSubsteps() {
+        let rounds = minutes(180, 15)
+        #expect(rounds == Array(repeating: 30, count: 6))
+        let uneven = minutes(200, 10)
+        #expect(uneven.count == TaskItem.maxSubsteps && uneven.reduce(0, +) == 200)
+        #expect(uneven.max()! - uneven.min()! <= 1)
+    }
+
+    @Test func clampsInputsAndTotalsAlwaysMatch() {
+        #expect(minutes(5, 45) == [15])                       // total clamps up to 15
+        #expect(minutes(999, 90).reduce(0, +) == 480)          // total clamps down to 480
+        #expect(minutes(60, 1) == Array(repeating: 10, count: 6)) // block clamps up to 10
+        for total in stride(from: 15, through: 480, by: 5) {
+            for block in [15, 25, 30, 45, 60, 90] {
+                let r = minutes(total, block)
+                #expect(r.reduce(0, +) == total && r.count <= TaskItem.maxSubsteps && r.allSatisfy { $0 >= 5 })
+            }
+        }
+    }
+
+    @Test func titlesAreEditableRoundLabels() {
+        let steps = TaskPlanningEngine.splitIntoBlocks(totalMinutes: 120, blockMinutes: 45)
+        #expect(steps.map(\.title) == ["第 1 轮（45 分钟）", "第 2 轮（45 分钟）", "第 3 轮（30 分钟）"])
+        #expect(steps.allSatisfy { !$0.isCompleted } && Set(steps.map(\.id)).count == 3)
+    }
+
+    @Test func loggedSecondsSumsLinkedSessionsIncludingActive() {
+        let taskID = UUID()
+        let now = d(2026, 3, 2, 12)
+        var a = session(d(2026, 3, 1, 9), d(2026, 3, 1, 9, 45)); a.focusTaskID = taskID
+        var b = session(d(2026, 3, 2, 10), d(2026, 3, 2, 10, 30)); b.focusTaskID = taskID
+        var active = session(d(2026, 3, 2, 11, 40), nil); active.focusTaskID = taskID
+        var other = session(d(2026, 3, 2, 8), d(2026, 3, 2, 9)); other.focusTaskID = UUID()
+        let plain = session(d(2026, 3, 2, 7), d(2026, 3, 2, 8))
+        let total = TaskPlanningEngine.loggedSeconds(for: taskID, in: [a, b, active, other, plain], now: now)
+        #expect(total == (45 + 30 + 20) * 60)
+        #expect(TaskPlanningEngine.loggedSeconds(for: UUID(), in: [a, b], now: now) == 0)
+    }
+
+    @Test func nextFocusTargetAdvancesThroughRounds() {
+        var t = TaskItem(title: "写综述", suggestedMinutes: 45,
+                         substeps: TaskPlanningEngine.splitIntoBlocks(totalMinutes: 120, blockMinutes: 45))
+        #expect(TaskPlanningEngine.nextFocusTarget(for: t).substep?.id == t.substeps[0].id)
+        #expect(TaskPlanningEngine.nextFocusTarget(for: t).minutes == 45)
+        t.substeps[0].isCompleted = true
+        t.substeps[1].isCompleted = true
+        let third = TaskPlanningEngine.nextFocusTarget(for: t)
+        #expect(third.substep?.id == t.substeps[2].id && third.minutes == 30)
+        t.substeps[2].isCompleted = true
+        let done = TaskPlanningEngine.nextFocusTarget(for: t)
+        #expect(done.substep == nil && done.minutes == 45)
+
+        let manual = TaskItem(title: "整理数据", suggestedMinutes: 25, substeps: [TaskSubstep(title: "清洗表格")])
+        #expect(TaskPlanningEngine.nextFocusTarget(for: manual).minutes == 25)
+        let empty = TaskItem(title: "读文献", suggestedMinutes: 15)
+        let fallback = TaskPlanningEngine.nextFocusTarget(for: empty)
+        #expect(fallback.substep == nil && fallback.minutes == 15)
+    }
+
+    @Test func estimateFieldsClampAndRoundTrip() throws {
+        var t = TaskItem(title: "长任务", estimatedTotalMinutes: 5, createdAt: d(2026, 3, 1, 9))
+        #expect(t.estimatedTotalMinutes == 15)
+        t.estimatedTotalMinutes = 9999
+        #expect(t.estimatedTotalMinutes == 480)
+        var step = TaskSubstep(title: "s", estimatedMinutes: 1)
+        #expect(step.estimatedMinutes == 5)
+        step.estimatedMinutes = 500
+        #expect(step.estimatedMinutes == 180)
+
+        t.estimatedTotalMinutes = 120
+        t.substeps = TaskPlanningEngine.splitIntoBlocks(totalMinutes: 120, blockMinutes: 45)
+        let data = try LabPersistenceStore.makeEncoder().encode(t)
+        let back = try LabPersistenceStore.makeDecoder().decode(TaskItem.self, from: data)
+        #expect(back == t)
+
+        // nil estimates are omitted on encode.
+        let plain = try LabPersistenceStore.makeEncoder().encode(TaskItem(title: "x", substeps: [TaskSubstep(title: "y")]))
+        let json = String(decoding: plain, as: UTF8.self)
+        #expect(!json.contains("estimatedTotalMinutes") && !json.contains("estimatedMinutes"))
+    }
+
+    @Test func legacyJSONDecodesWithoutNewFields() throws {
+        let id = UUID()
+        let legacyTask = #"{"id":"\#(id.uuidString)","title":"旧任务","substeps":[{"id":"\#(UUID().uuidString)","title":"旧步骤","isCompleted":true}]}"#
+        let task = try LabPersistenceStore.makeDecoder().decode(TaskItem.self, from: Data(legacyTask.utf8))
+        #expect(task.estimatedTotalMinutes == nil && task.substeps.count == 1)
+        #expect(task.substeps[0].estimatedMinutes == nil && task.substeps[0].isCompleted)
+
+        let malformed = #"{"id":"\#(id.uuidString)","estimatedTotalMinutes":"two hours","substeps":[{"title":"a","estimatedMinutes":"x"},{"title":"b","estimatedMinutes":999}]}"#
+        let repaired = try LabPersistenceStore.makeDecoder().decode(TaskItem.self, from: Data(malformed.utf8))
+        #expect(repaired.estimatedTotalMinutes == nil)
+        #expect(repaired.substeps.map(\.estimatedMinutes) == [nil, 180])
+
+        let legacySession = Data("""
+        {"id":"33333333-3333-3333-3333-333333333333","startTime":"2026-12-03T06:00:00Z","goal":"Old","notes":"",
+         "isManualEntry":false,"focusTaskID":"\(id.uuidString)",
+         "createdAt":"2026-12-03T06:00:00Z","updatedAt":"2026-12-03T06:00:00Z"}
+        """.utf8)
+        let decoded = try LabPersistenceStore.makeDecoder().decode(LabSession.self, from: legacySession)
+        #expect(decoded.focusTaskID == id && decoded.focusSubstepID == nil)
+
+        let stepID = UUID()
+        var s = session(d(2026, 3, 1, 9), nil)
+        s.focusTaskID = id
+        s.focusSubstepID = stepID
+        let roundTrip = try LabPersistenceStore.makeDecoder().decode(
+            LabSession.self, from: LabPersistenceStore.makeEncoder().encode(s))
+        #expect(roundTrip.focusSubstepID == stepID && roundTrip == s)
+        let noStep = String(decoding: try LabPersistenceStore.makeEncoder().encode(session(d(2026, 3, 1, 9), nil)), as: UTF8.self)
+        #expect(!noStep.contains("focusSubstepID"))
     }
 }

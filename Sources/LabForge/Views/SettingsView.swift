@@ -247,6 +247,7 @@ private struct DailyTargetSection: View {
 private struct MenuBarShortcutSoundSection: View {
     @Environment(LabForgeViewModel.self) private var viewModel
 
+    private static let maxSessionOptions: [(hours: Int, title: String)] = [(0, "关闭"), (4, "4 小时"), (6, "6 小时"), (8, "8 小时"), (12, "12 小时")]
     private static let sleepThresholds: [(minutes: Int, title: String)] = [(0, "关闭"), (15, "15 分钟"), (30, "30 分钟"), (60, "60 分钟")]
 
     var body: some View {
@@ -310,12 +311,34 @@ private struct MenuBarShortcutSoundSection: View {
             }
             ClaudeDivider(color: ClaudePalette.hairlineSoft)
 
-            row(icon: "moon.zzz", title: "休眠恢复提示",
-                detail: "计时中电脑休眠超过设定时长，唤醒后询问是否保留这段时间") {
+            row(icon: "moon.zzz", title: "离开 / 休眠防忘关检测",
+                detail: "计时中电脑休眠、熄屏或无键鼠操作超过设定时长后询问是否保留（无需系统权限）；设为「关闭」仅停用普通离开提示，若下方自动收工仍开启，倒计时 15 分钟无人操作及跨午夜 / 超长无操作（30 分钟空闲）仍会自动兜底") {
                 Picker("", selection: $vm.sleepPromptThresholdMinutes) {
                     ForEach(Self.sleepThresholds, id: \.minutes) { Text($0.title).tag($0.minutes) }
                     if !Self.sleepThresholds.contains(where: { $0.minutes == viewModel.sleepPromptThresholdMinutes }) {
                         Text("\(viewModel.sleepPromptThresholdMinutes) 分钟").tag(viewModel.sleepPromptThresholdMinutes)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 120)
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            row(icon: "stop.circle", title: "忘关自动收工保护",
+                detail: "倒计时到点 15 分钟无人操作、或离开电脑后跨午夜 / 超长未关时，自动按最后活跃时刻收工；可随时微调") {
+                Toggle("", isOn: $vm.autoStopUnattendedEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            row(icon: "hourglass", title: "单段最长防忘关上限",
+                detail: "单段连续计时超过上限时：人不在就自动收工，人还在就轻轻问一句") {
+                Picker("", selection: $vm.maxSessionHours) {
+                    ForEach(Self.maxSessionOptions, id: \.hours) { Text($0.title).tag($0.hours) }
+                    if !Self.maxSessionOptions.contains(where: { $0.hours == viewModel.maxSessionHours }) {
+                        Text("\(viewModel.maxSessionHours) 小时").tag(viewModel.maxSessionHours)
                     }
                 }
                 .labelsHidden()

@@ -246,21 +246,102 @@ extension LabForgeViewModel {
 
     // MARK: Substeps
 
-    func addSubstep(taskID: UUID, title: String) {
+    func addSubstep(taskID: UUID, title: String, estimatedMinutes: Int? = nil) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var t = task(id: taskID) else { return }
         guard t.substeps.count < TaskItem.maxSubsteps else {
-            show("最多 3 个小步骤，拆得够小就好。", .info)
+            show("最多 \(TaskItem.maxSubsteps) 个小步骤，拆得够小就好。", .info)
             return
         }
-        t.substeps.append(TaskSubstep(title: trimmed))
+        t.substeps.append(TaskSubstep(title: trimmed, estimatedMinutes: estimatedMinutes))
         t.updatedAt = Date()
         replaceTask(t)
+    }
+
+    // MARK: Long-task breakdown
+
+    /// Splits a long task into focus rounds (e.g. 2h → 45m + 45m + 30m), replacing its substeps.
+    func splitTask(id: UUID, totalMinutes: Int, blockMinutes: Int, replaceExisting: Bool = true) {
+        guard var t = task(id: id) else { return }
+        let rounds = TaskPlanningEngine.splitIntoBlocks(totalMinutes: totalMinutes, blockMinutes: blockMinutes)
+        guard !rounds.isEmpty else { return }
+        t.estimatedTotalMinutes = totalMinutes
+        t.suggestedMinutes = min(blockMinutes, TaskItem.suggestedMinutesRange.upperBound)
+        if replaceExisting || t.substeps.isEmpty {
+            t.substeps = rounds
+        } else {
+            t.substeps = Array((t.substeps + rounds).prefix(TaskItem.maxSubsteps))
+        }
+        if t.isCompleted, t.substeps.contains(where: { !$0.isCompleted }) {
+            t.isCompleted = false
+            t.completedAt = nil
+        }
+        t.updatedAt = Date()
+        let firstRoundID = t.substeps.first(where: { !$0.isCompleted })?.id
+        let ok = commitPlanning { data in
+            guard let i = data.tasks.firstIndex(where: { $0.id == id }) else { return }
+            data.tasks[i] = t
+            if let active = data.activeSession, active.focusTaskID == id,
+               let sIdx = data.sessions.firstIndex(where: { $0.id == active.id }),
+               let currentStepID = data.sessions[sIdx].focusSubstepID,
+               !t.substeps.contains(where: { $0.id == currentStepID }) {
+                data.sessions[sIdx].focusSubstepID = firstRoundID
+                data.sessions[sIdx].updatedAt = Date()
+            }
+        }
+        guard ok else { return }
+        show("已拆成 \(rounds.count) 轮（\(Self.roundsSummary(rounds))），按节奏一轮轮推就好。", .success)
+    }
+
+    /// "45m + 45m + 30m".
+    static func roundsSummary(_ steps: [TaskSubstep]) -> String {
+        steps.map { "\($0.estimatedMinutes.map(String.init) ?? "?")m" }.joined(separator: " + ")
+    }
+
+    /// Focused seconds logged against `taskID` (the running session counts live via `now`).
+    func loggedSeconds(for taskID: UUID) -> TimeInterval {
+        TaskPlanningEngine.loggedSeconds(for: taskID, in: data.sessions, now: now)
+    }
+
+    /// Marks one round done after its focus block. Completes the whole task only when it was the last
+    /// open round; otherwise encourages the next round without overstating progress.
+    func completeSubstepAfterFocus(taskID: UUID, substepID: UUID, toastSuffix: String) {
+        guard var t = task(id: taskID) else { return }
+        guard let i = t.substeps.firstIndex(where: { $0.id == substepID })
+                ?? t.substeps.firstIndex(where: { !$0.isCompleted }) else { return }
+        let title = t.substeps[i].title
+        if !t.substeps[i].isCompleted {
+            t.substeps[i].isCompleted = true
+            t.updatedAt = Date()
+        }
+        if t.substeps.allSatisfy(\.isCompleted) {
+            if t.isCompleted {
+                replaceTask(t)
+            } else {
+                // Persist the substep first, then complete the task (celebration + toast live there).
+                guard replaceTask(t) else { return }
+                setTaskCompleted(id: taskID, true)
+            }
+            return
+        }
+        guard replaceTask(t) else { return }
+        let remaining = t.substeps.filter { !$0.isCompleted }.count
+        playChime()
+        show("完成「\(title)」，还剩 \(remaining) 轮。\(toastSuffix)", .success)
     }
 
     func toggleSubstep(taskID: UUID, substepID: UUID) {
         guard var t = task(id: taskID), let i = t.substeps.firstIndex(where: { $0.id == substepID }) else { return }
         t.substeps[i].isCompleted.toggle()
+        t.updatedAt = Date()
+        replaceTask(t)
+    }
+
+    func renameSubstep(taskID: UUID, substepID: UUID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var t = task(id: taskID), let i = t.substeps.firstIndex(where: { $0.id == substepID }),
+              t.substeps[i].title != trimmed else { return }
+        t.substeps[i].title = trimmed
         t.updatedAt = Date()
         replaceTask(t)
     }

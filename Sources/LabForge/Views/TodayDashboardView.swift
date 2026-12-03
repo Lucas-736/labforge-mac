@@ -15,7 +15,11 @@ struct TodayDashboardView: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
                 if let prompt = viewModel.pendingSleepRecovery {
-                    SleepRecoveryBanner(prompt: prompt)
+                    SessionRecoveryBanner(prompt: prompt)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+                if let notice = viewModel.autoClosedNotice {
+                    AutoClosedNoticeBanner(notice: notice)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
                 if let prompt = viewModel.focusCompletionPrompt {
@@ -49,6 +53,7 @@ struct TodayDashboardView: View {
         }
         .scrollContentBackground(.hidden)
         .animation(.easeOut(duration: 0.2), value: viewModel.pendingSleepRecovery)
+        .animation(.easeOut(duration: 0.2), value: viewModel.autoClosedNotice)
         .animation(.easeOut(duration: 0.2), value: viewModel.focusCompletionPrompt)
         .animation(.easeOut(duration: 0.2), value: viewModel.shouldShowGentleWakePrompt)
         .sheet(isPresented: $isEditingProfile) {
@@ -393,57 +398,11 @@ private struct TodaySessionsCard: View {
     }
 }
 
-// MARK: - Sleep recovery
-
-/// Calm warm banner shown after the Mac slept through part of a running session.
-private struct SleepRecoveryBanner: View {
-    @Environment(LabForgeViewModel.self) private var viewModel
-    let prompt: SleepRecoveryPrompt
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 16) {
-            Image(systemName: "moon.zzz")
-                .font(.system(size: 18, weight: .regular))
-                .foregroundStyle(ClaudePalette.accentForeground)
-                .frame(width: 36, height: 36)
-                .background(Circle().fill(ClaudePalette.canvas))
-                .overlay(Circle().strokeBorder(ClaudePalette.hairline, lineWidth: 1))
-            VStack(alignment: .leading, spacing: 4) {
-                Text("电脑刚刚休眠过")
-                    .font(ClaudeTypography.serif(18))
-                    .tracking(-0.3)
-                    .foregroundStyle(ClaudePalette.ink)
-                Text("检测到电脑休眠了 \(awayText)（自 \(LabForgeViewModel.timeString(prompt.sleepStart)) 起），要如何处理这段计时？")
-                    .font(ClaudeTypography.bodySM)
-                    .foregroundStyle(ClaudePalette.body)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
-                    Button("保留全部计时", action: viewModel.keepSleepTime)
-                        .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
-                    Button("按休眠时刻收工", action: viewModel.endSessionAtSleepStart)
-                        .buttonStyle(ClaudeSecondaryButtonStyle(height: 30, compact: true))
-                    Button("忽略", action: viewModel.dismissSleepRecovery)
-                        .buttonStyle(ClaudeTextButtonStyle())
-                        .padding(.leading, 6)
-                }
-                .padding(.top, 6)
-            }
-            Spacer(minLength: 0)
-        }
-        .claudeCard(.soft, padding: 18)
-    }
-
-    private var awayText: String {
-        let minutes = max(0, Int(prompt.awaySeconds / 60))
-        let h = minutes / 60, m = minutes % 60
-        return h > 0 ? "\(h) 小时 \(m) 分钟" : "\(m) 分钟"
-    }
-}
-
 // MARK: - Core tasks & spark notes
 
 private struct TodayCoreTasksCard: View {
     @Environment(LabForgeViewModel.self) private var viewModel
+    @State private var editingTask: TaskItem?
 
     var body: some View {
         let tasks = viewModel.dailyFocusTasks
@@ -456,7 +415,7 @@ private struct TodayCoreTasksCard: View {
             if !tasks.isEmpty {
                 VStack(spacing: 8) {
                     ForEach(tasks) { task in
-                        CoreFocusTaskRow(task: task)
+                        CoreFocusTaskRow(task: task, showsSubsteps: true, onEdit: { editingTask = task })
                     }
                 }
             }
@@ -465,6 +424,11 @@ private struct TodayCoreTasksCard: View {
             }
         }
         .claudeCard(.canvas, padding: 24)
+        .sheet(item: $editingTask) { task in
+            TaskEditorSheet(task: task)
+                .environment(viewModel)
+                .preferredColorScheme(viewModel.preferredColorScheme)
+        }
     }
 }
 
@@ -569,7 +533,7 @@ private struct FocusCompletionBanner: View {
                     .font(ClaudeTypography.serif(18))
                     .tracking(-0.3)
                     .foregroundStyle(ClaudePalette.ink)
-                Text(prompt.taskTitle.map { "「\($0)」· 计时仍在继续，不丢一秒。状态正好就顺手继续，累了就休息 5 分钟。" }
+                Text(FocusCompletionCopy.subject(prompt).map { "\($0) · 计时仍在继续，不丢一秒。状态正好就顺手继续，累了就休息 5 分钟。" }
                      ?? "计时仍在继续，不丢一秒。状态正好就顺手继续，累了就休息 5 分钟。")
                     .font(ClaudeTypography.bodySM)
                     .foregroundStyle(ClaudePalette.body)
@@ -581,7 +545,14 @@ private struct FocusCompletionBanner: View {
                         .buttonStyle(ClaudeSecondaryButtonStyle(height: 32, compact: true))
                     Button("收工") { viewModel.finishFocusSession() }
                         .buttonStyle(ClaudeSecondaryButtonStyle(height: 32, compact: true))
-                    if prompt.taskID != nil {
+                    if prompt.substepID != nil {
+                        Button("完成本轮小步并休息 5m") { viewModel.finishAndStartRest(completeActiveSubstep: true) }
+                            .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+                            .padding(.leading, 6)
+                        Button("完成本轮小步并收工") { viewModel.finishFocusSession(completeActiveSubstep: true) }
+                            .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+                            .padding(.leading, 6)
+                    } else if prompt.taskID != nil {
                         Button("完成任务并收工") { viewModel.finishFocusSession(completeActiveTask: true) }
                             .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
                             .padding(.leading, 6)
@@ -592,5 +563,14 @@ private struct FocusCompletionBanner: View {
             Spacer(minLength: 0)
         }
         .claudeCard(.soft, padding: 18)
+    }
+}
+
+/// Shared copy for the countdown-completion prompt (dashboard banner + menu bar card).
+enum FocusCompletionCopy {
+    /// "「论文初稿」第 1 轮（45 分钟）" / "「论文初稿」" / nil.
+    static func subject(_ prompt: FocusCompletionPrompt) -> String? {
+        guard let title = prompt.taskTitle else { return nil }
+        return prompt.substepTitle.map { "「\(title)」\($0)" } ?? "「\(title)」"
     }
 }

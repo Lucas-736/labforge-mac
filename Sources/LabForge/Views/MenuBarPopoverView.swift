@@ -21,20 +21,33 @@ struct MenuBarPopoverView: View {
                 StreakFlameBadge(streak: streak.currentStreak, lit: streak.isCheckedInToday)
             }
             .padding(.bottom, 14)
+            .layoutPriority(1)
 
             timerBlock
                 .padding(.bottom, 12)
+                .layoutPriority(1)
 
-            if let prompt = viewModel.focusCompletionPrompt {
+            if let recovery = viewModel.pendingSleepRecovery, viewModel.isActive {
+                SessionRecoveryBanner(prompt: recovery, compact: true)
+                    .padding(.bottom, 12)
+                    .layoutPriority(1)
+            } else if let notice = viewModel.autoClosedNotice, !viewModel.isActive {
+                AutoClosedNoticeBanner(notice: notice, compact: true)
+                    .padding(.bottom, 12)
+                    .layoutPriority(1)
+            } else if let prompt = viewModel.focusCompletionPrompt {
                 completionCard(prompt)
                     .padding(.bottom, 12)
+                    .layoutPriority(1)
             } else if let rest = viewModel.restRemainingSeconds, !viewModel.isActive {
                 restStrip(rest)
                     .padding(.bottom, 12)
+                    .layoutPriority(1)
             }
 
             controls
                 .padding(.bottom, 12)
+                .layoutPriority(1)
 
             ViewThatFits(in: .vertical) {
                 middleSections
@@ -42,18 +55,23 @@ struct MenuBarPopoverView: View {
                     middleSections
                         .padding(.trailing, 4)
                 }
-                .frame(height: 260)
+                .frame(minHeight: 72, maxHeight: 260)
             }
             .padding(.bottom, 12)
 
-            ClaudeDivider().padding(.bottom, 10)
+            ClaudeDivider()
+                .padding(.bottom, 10)
+                .layoutPriority(1)
             footer
+                .layoutPriority(1)
         }
         .padding(18)
         .frame(width: 360)
         .frame(maxHeight: 640)
         .background(ClaudePalette.canvas)
         .animation(.easeOut(duration: 0.18), value: viewModel.focusCompletionPrompt)
+        .animation(.easeOut(duration: 0.18), value: viewModel.pendingSleepRecovery)
+        .animation(.easeOut(duration: 0.18), value: viewModel.autoClosedNotice)
         .animation(.easeOut(duration: 0.18), value: notesExpanded)
     }
 
@@ -140,7 +158,7 @@ struct MenuBarPopoverView: View {
             Text("这 \(prompt.plannedMinutes) 分钟完成了")
                 .claudeDisplay(18, tracking: -0.3)
                 .foregroundStyle(ClaudePalette.ink)
-            Text(prompt.taskTitle.map { "「\($0)」· 计时仍在继续，不丢一秒。" } ?? "计时仍在继续，不丢一秒。")
+            Text(FocusCompletionCopy.subject(prompt).map { "\($0) · 计时仍在继续，不丢一秒。" } ?? "计时仍在继续，不丢一秒。")
                 .font(ClaudeTypography.bodySM)
                 .foregroundStyle(ClaudePalette.muted)
                 .lineLimit(2)
@@ -152,7 +170,18 @@ struct MenuBarPopoverView: View {
                 Button("收工") { viewModel.finishFocusSession() }
                     .buttonStyle(ClaudeSecondaryButtonStyle(fullWidth: true, height: 32))
             }
-            if prompt.taskID != nil {
+            if prompt.substepID != nil {
+                HStack(spacing: 14) {
+                    Button {
+                        viewModel.finishAndStartRest(completeActiveSubstep: true)
+                    } label: {
+                        Label("完成本轮小步并休息 5m", systemImage: "checkmark.circle")
+                    }
+                    Button("完成本轮小步并收工") { viewModel.finishFocusSession(completeActiveSubstep: true) }
+                }
+                .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+                .lineLimit(1)
+            } else if prompt.taskID != nil {
                 Button {
                     viewModel.finishFocusSession(completeActiveTask: true)
                 } label: {

@@ -16,6 +16,8 @@ public struct LabSession: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var plannedCountdownEnd: Date?
     /// v1.2 linked `TaskItem.id` when started from a planned/matrix task.
     public var focusTaskID: UUID?
+    /// v1.3 linked `TaskSubstep.id` when focusing one round/step of a split task.
+    public var focusSubstepID: UUID?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -30,6 +32,7 @@ public struct LabSession: Codable, Sendable, Equatable, Hashable, Identifiable {
         plannedFocusMinutes: Int? = nil,
         plannedCountdownEnd: Date? = nil,
         focusTaskID: UUID? = nil,
+        focusSubstepID: UUID? = nil,
         createdAt: Date? = nil,
         updatedAt: Date? = nil
     ) {
@@ -43,6 +46,7 @@ public struct LabSession: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.plannedFocusMinutes = plannedFocusMinutes.map { FocusTimerMode.countdown(clamping: $0).minutes ?? $0 }
         self.plannedCountdownEnd = plannedCountdownEnd
         self.focusTaskID = focusTaskID
+        self.focusSubstepID = focusSubstepID
         let created = createdAt ?? startTime
         self.createdAt = created
         self.updatedAt = updatedAt ?? created
@@ -50,7 +54,7 @@ public struct LabSession: Codable, Sendable, Equatable, Hashable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, startTime, endTime, goal, notes, isManualEntry, category
-        case plannedFocusMinutes, plannedCountdownEnd, focusTaskID
+        case plannedFocusMinutes, plannedCountdownEnd, focusTaskID, focusSubstepID
         case createdAt, updatedAt
     }
 
@@ -69,6 +73,7 @@ public struct LabSession: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.plannedFocusMinutes = rawMinutes.map { FocusTimerMode.countdown(clamping: $0).minutes ?? $0 }
         self.plannedCountdownEnd = (try? c.decodeIfPresent(Date.self, forKey: .plannedCountdownEnd)) ?? nil
         self.focusTaskID = (try? c.decodeIfPresent(UUID.self, forKey: .focusTaskID)) ?? nil
+        self.focusSubstepID = (try? c.decodeIfPresent(UUID.self, forKey: .focusSubstepID)) ?? nil
         self.createdAt = try c.decode(Date.self, forKey: .createdAt)
         self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
     }
@@ -85,6 +90,7 @@ public struct LabSession: Codable, Sendable, Equatable, Hashable, Identifiable {
         try c.encodeIfPresent(plannedFocusMinutes, forKey: .plannedFocusMinutes)
         try c.encodeIfPresent(plannedCountdownEnd, forKey: .plannedCountdownEnd)
         try c.encodeIfPresent(focusTaskID, forKey: .focusTaskID)
+        try c.encodeIfPresent(focusSubstepID, forKey: .focusSubstepID)
         try c.encode(createdAt, forKey: .createdAt)
         try c.encode(updatedAt, forKey: .updatedAt)
     }

@@ -193,23 +193,43 @@ public enum TimeBoxSlot: String, Codable, Sendable, CaseIterable, Identifiable {
 // MARK: - Task substep
 
 public struct TaskSubstep: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public static let estimatedMinutesRange: ClosedRange<Int> = 5...180
+
     public var id: UUID
     public var title: String
     public var isCompleted: Bool
+    /// Optional planned focus length for this step (clamped to `5...180`). `nil` in legacy data.
+    public var estimatedMinutes: Int? {
+        didSet { if let m = estimatedMinutes, !Self.estimatedMinutesRange.contains(m) { estimatedMinutes = Self.clamp(m) } }
+    }
 
-    public init(id: UUID = UUID(), title: String, isCompleted: Bool = false) {
+    public init(id: UUID = UUID(), title: String, isCompleted: Bool = false, estimatedMinutes: Int? = nil) {
         self.id = id
         self.title = title
         self.isCompleted = isCompleted
+        self.estimatedMinutes = estimatedMinutes.map(Self.clamp)
     }
 
-    private enum CodingKeys: String, CodingKey { case id, title, isCompleted }
+    private enum CodingKeys: String, CodingKey { case id, title, isCompleted, estimatedMinutes }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
         self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
         self.isCompleted = (try? c.decodeIfPresent(Bool.self, forKey: .isCompleted)) ?? false
+        self.estimatedMinutes = ((try? c.decodeIfPresent(Int.self, forKey: .estimatedMinutes)) ?? nil).map(Self.clamp)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encode(isCompleted, forKey: .isCompleted)
+        try c.encodeIfPresent(estimatedMinutes, forKey: .estimatedMinutes)
+    }
+
+    static func clamp(_ value: Int) -> Int {
+        min(max(value, estimatedMinutesRange.lowerBound), estimatedMinutesRange.upperBound)
     }
 }
 
@@ -220,8 +240,10 @@ public struct TaskSubstep: Codable, Sendable, Equatable, Hashable, Identifiable 
 /// `suggestedMinutes` is always clamped to `5...180` and `substeps` never exceeds `maxSubsteps`.
 /// Decoding is resilient: only `id` is required; every other field falls back to its default.
 public struct TaskItem: Codable, Sendable, Equatable, Hashable, Identifiable {
-    public static let maxSubsteps = 3
+    /// Enough to split a 2–3h task into 25m/30m/45m rounds without becoming an endless checklist.
+    public static let maxSubsteps = 6
     public static let suggestedMinutesRange: ClosedRange<Int> = 5...180
+    public static let estimatedTotalMinutesRange: ClosedRange<Int> = 15...480
 
     public var id: UUID
     public var title: String
@@ -236,6 +258,14 @@ public struct TaskItem: Codable, Sendable, Equatable, Hashable, Identifiable {
     /// At most `maxSubsteps` entries.
     public var substeps: [TaskSubstep] {
         didSet { if substeps.count > Self.maxSubsteps { substeps = Array(substeps.prefix(Self.maxSubsteps)) } }
+    }
+    /// Optional whole-task estimate (clamped to `15...480`), e.g. 120 for a 2h core task.
+    public var estimatedTotalMinutes: Int? {
+        didSet {
+            if let m = estimatedTotalMinutes, !Self.estimatedTotalMinutesRange.contains(m) {
+                estimatedTotalMinutes = Self.clampTotal(m)
+            }
+        }
     }
     public var isCompleted: Bool
     public var completedAt: Date?
@@ -255,6 +285,7 @@ public struct TaskItem: Codable, Sendable, Equatable, Hashable, Identifiable {
         category: SessionCategory = .experiment,
         suggestedMinutes: Int = 15,
         substeps: [TaskSubstep] = [],
+        estimatedTotalMinutes: Int? = nil,
         isCompleted: Bool = false,
         completedAt: Date? = nil,
         plannedDateKey: String? = nil,
@@ -270,6 +301,7 @@ public struct TaskItem: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.category = category
         self.suggestedMinutes = Self.clampMinutes(suggestedMinutes)
         self.substeps = Array(substeps.prefix(Self.maxSubsteps))
+        self.estimatedTotalMinutes = estimatedTotalMinutes.map(Self.clampTotal)
         self.isCompleted = isCompleted
         self.completedAt = completedAt
         self.plannedDateKey = plannedDateKey
@@ -287,7 +319,7 @@ public struct TaskItem: Codable, Sendable, Equatable, Hashable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, notes, quadrant, timeBox, category, suggestedMinutes, substeps
+        case id, title, notes, quadrant, timeBox, category, suggestedMinutes, substeps, estimatedTotalMinutes
         case isCompleted, completedAt, plannedDateKey, isDailyFocus, createdAt, updatedAt
     }
 
@@ -307,6 +339,7 @@ public struct TaskItem: Codable, Sendable, Equatable, Hashable, Identifiable {
             category: value(SessionCategory.self, .category) ?? .default,
             suggestedMinutes: value(Int.self, .suggestedMinutes) ?? 15,
             substeps: value([TaskSubstep].self, .substeps) ?? [],
+            estimatedTotalMinutes: value(Int.self, .estimatedTotalMinutes),
             isCompleted: value(Bool.self, .isCompleted) ?? false,
             completedAt: value(Date.self, .completedAt),
             plannedDateKey: (key?.isEmpty ?? true) ? nil : key,
@@ -326,6 +359,7 @@ public struct TaskItem: Codable, Sendable, Equatable, Hashable, Identifiable {
         try c.encode(category, forKey: .category)
         try c.encode(suggestedMinutes, forKey: .suggestedMinutes)
         try c.encode(substeps, forKey: .substeps)
+        try c.encodeIfPresent(estimatedTotalMinutes, forKey: .estimatedTotalMinutes)
         try c.encode(isCompleted, forKey: .isCompleted)
         try c.encodeIfPresent(completedAt, forKey: .completedAt)
         try c.encodeIfPresent(plannedDateKey, forKey: .plannedDateKey)
@@ -336,6 +370,10 @@ public struct TaskItem: Codable, Sendable, Equatable, Hashable, Identifiable {
 
     static func clampMinutes(_ value: Int) -> Int {
         min(max(value, suggestedMinutesRange.lowerBound), suggestedMinutesRange.upperBound)
+    }
+
+    static func clampTotal(_ value: Int) -> Int {
+        min(max(value, estimatedTotalMinutesRange.lowerBound), estimatedTotalMinutesRange.upperBound)
     }
 }
 

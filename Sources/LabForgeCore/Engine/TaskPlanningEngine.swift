@@ -103,6 +103,62 @@ public enum TaskPlanningEngine: Sendable {
         }
     }
 
+    // MARK: Long-task breakdown
+
+    /// Allowed per-round focus length for `splitIntoBlocks`.
+    public static let splitBlockMinutesRange: ClosedRange<Int> = 10...90
+    /// A trailing remainder shorter than this is folded into the previous round instead of
+    /// becoming its own tiny round.
+    public static let minimumTailMinutes = 10
+
+    /// Minutes per round when splitting `totalMinutes` (clamped `15...480`) into `blockMinutes`
+    /// (clamped `10...90`) focus rounds. Always sums to the clamped total and never exceeds
+    /// `TaskItem.maxSubsteps` rounds (evenly redistributed when it would).
+    public static func splitMinutes(totalMinutes: Int, blockMinutes: Int) -> [Int] {
+        let range = TaskItem.estimatedTotalMinutesRange
+        let total = min(max(totalMinutes, range.lowerBound), range.upperBound)
+        let block = min(max(blockMinutes, splitBlockMinutesRange.lowerBound), splitBlockMinutesRange.upperBound)
+        let maxRounds = TaskItem.maxSubsteps
+
+        var rounds = Array(repeating: block, count: total / block)
+        let remainder = total % block
+        if remainder > 0 {
+            if remainder < minimumTailMinutes, let last = rounds.indices.last {
+                rounds[last] = min(rounds[last] + remainder, TaskSubstep.estimatedMinutesRange.upperBound)
+            } else {
+                rounds.append(remainder)
+            }
+        }
+        guard rounds.count > maxRounds else { return rounds }
+        let base = total / maxRounds
+        let extra = total % maxRounds
+        return (0..<maxRounds).map { base + ($0 < extra ? 1 : 0) }
+    }
+
+    /// Editable substeps like "第 1 轮（45 分钟）", one per round of `splitMinutes`, each carrying
+    /// its own `estimatedMinutes`.
+    public static func splitIntoBlocks(totalMinutes: Int, blockMinutes: Int, labelPrefix: String = "第") -> [TaskSubstep] {
+        splitMinutes(totalMinutes: totalMinutes, blockMinutes: blockMinutes).enumerated().map { index, minutes in
+            TaskSubstep(title: "\(labelPrefix) \(index + 1) 轮（\(minutes) 分钟）", estimatedMinutes: minutes)
+        }
+    }
+
+    /// Total focused seconds linked to `taskID` (active sessions counted up to `now`).
+    public static func loggedSeconds(for taskID: UUID, in sessions: [LabSession], now: Date = Date()) -> TimeInterval {
+        sessions.reduce(0) { sum, session in
+            session.focusTaskID == taskID ? sum + session.duration(asOf: now) : sum
+        }
+    }
+
+    /// The first incomplete substep (with its minutes, falling back to `suggestedMinutes`), or
+    /// `nil` + `suggestedMinutes` when the task has no open substeps.
+    public static func nextFocusTarget(for task: TaskItem) -> (substep: TaskSubstep?, minutes: Int) {
+        if let step = task.substeps.first(where: { !$0.isCompleted }) {
+            return (step, step.estimatedMinutes ?? task.suggestedMinutes)
+        }
+        return (nil, task.suggestedMinutes)
+    }
+
     // MARK: Spark notes
 
     /// Unresolved notes, newest first.

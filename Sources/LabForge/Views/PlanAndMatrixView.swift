@@ -550,6 +550,7 @@ private struct MatrixTaskRow: View {
     let task: TaskItem
     let onEdit: () -> Void
     @State private var isHovered = false
+    @State private var showingSplit = false
 
     var body: some View {
         let isPinnedToday = task.isDailyFocus && task.plannedDateKey == viewModel.todayKey
@@ -570,7 +571,8 @@ private struct MatrixTaskRow: View {
                     if !task.substeps.isEmpty {
                         SubstepProgressText(task: task)
                     }
-                    Text("\(task.suggestedMinutes)m")
+                    Text(task.estimatedTotalMinutes.map { "共 \(TaskMinutesFormat.short($0)) · 每轮 \(task.suggestedMinutes)m" }
+                         ?? "\(task.suggestedMinutes)m")
                         .font(ClaudeTypography.number(10.5))
                         .foregroundStyle(ClaudePalette.mutedSoft)
                 }
@@ -598,6 +600,9 @@ private struct MatrixTaskRow: View {
                         Button("移出时间盒") { viewModel.setTimeBox(id: task.id, nil) }
                     }
                 }
+                if !task.isCompleted {
+                    Button(task.substeps.isEmpty ? "拆解长任务…" : "重新拆解…") { showingSplit = true }
+                }
                 Divider()
                 Button("编辑…", action: onEdit)
                 Button("删除", role: .destructive) { viewModel.deleteTask(id: task.id) }
@@ -611,6 +616,10 @@ private struct MatrixTaskRow: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .opacity(isHovered ? 1 : 0.6)
+            .popover(isPresented: $showingSplit, arrowEdge: .bottom) {
+                TaskSplitPopover(task: task) { showingSplit = false }
+                    .environment(viewModel)
+            }
         }
         .padding(.vertical, 8)
         .contentShape(Rectangle())
@@ -762,7 +771,8 @@ struct SparkNoteRow: View {
 
 // MARK: - Shared task pieces (also used by Today & the menu bar popover)
 
-/// A core-task row: checkbox, title, badges, optional inline substeps, 1-click focus, edit, unpin.
+/// A core-task row: checkbox, title, badges, cumulative progress, optional inline substeps (each with its
+/// own ▶), 1-click focus on the next round, 拆解, edit, unpin. `compact` is the menu bar variant.
 struct CoreFocusTaskRow: View {
     @Environment(LabForgeViewModel.self) private var viewModel
     let task: TaskItem
@@ -770,30 +780,49 @@ struct CoreFocusTaskRow: View {
     var compact = false
     var onEdit: (() -> Void)? = nil
     @State private var substepDraft = ""
+    @State private var showingSplit = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: compact ? 8 : 12) {
                 ClaudeCheckCircle(isOn: task.isCompleted, size: compact ? 15 : 18) { viewModel.toggleTaskCompleted(id: task.id) }
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: compact ? 2 : 4) {
                     Text(task.trimmedTitle)
                         .font(compact ? ClaudeTypography.bodySM : ClaudeTypography.bodyMD.weight(.medium))
                         .foregroundStyle(task.isCompleted ? ClaudePalette.mutedSoft : ClaudePalette.ink)
                         .strikethrough(task.isCompleted, color: ClaudePalette.mutedSoft)
                         .lineLimit(compact ? 1 : 2)
-                    if !compact {
+                    if compact {
+                        if !task.isCompleted, let next = task.substeps.first(where: { !$0.isCompleted }) {
+                            Text("下一步：\(next.title) · \(task.substeps.filter(\.isCompleted).count)/\(task.substeps.count)")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(ClaudePalette.mutedSoft)
+                                .lineLimit(1)
+                        }
+                    } else {
                         HStack(spacing: 6) {
                             QuadrantBadge(quadrant: task.quadrant)
                             if let slot = task.timeBox { TimeBoxBadge(slot: slot) }
                             if !task.substeps.isEmpty { SubstepProgressText(task: task) }
                         }
+                        TaskLoggedProgress(task: task)
                     }
                 }
                 Spacer(minLength: 6)
                 if !task.isCompleted {
                     StartTaskFocusButton(task: task, compact: compact)
                 }
-                if !compact {
+                if compact {
+                    if !task.isCompleted && task.substeps.isEmpty {
+                        // Nested popovers misbehave inside MenuBarExtra: open the dashboard instead.
+                        Button { viewModel.openDashboard(tab: .today) } label: {
+                            Image(systemName: "scissors").font(.system(size: 8.5, weight: .medium))
+                        }
+                        .buttonStyle(ClaudeIconButtonStyle(size: 22))
+                        .help("拆解长任务（在主窗口按时长切成几轮）")
+                    }
+                } else {
+                    if !task.isCompleted { splitButton }
                     if let onEdit {
                         Button(action: onEdit) { Image(systemName: "pencil") }
                             .buttonStyle(ClaudeIconButtonStyle(size: 28))
@@ -807,21 +836,7 @@ struct CoreFocusTaskRow: View {
             if showsSubsteps && !compact {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(task.substeps) { step in
-                        HStack(spacing: 8) {
-                            ClaudeCheckCircle(isOn: step.isCompleted, size: 13) {
-                                viewModel.toggleSubstep(taskID: task.id, substepID: step.id)
-                            }
-                            Text(step.title)
-                                .font(ClaudeTypography.bodySM)
-                                .foregroundStyle(step.isCompleted ? ClaudePalette.mutedSoft : ClaudePalette.body)
-                                .strikethrough(step.isCompleted, color: ClaudePalette.mutedSoft)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Button { viewModel.removeSubstep(taskID: task.id, substepID: step.id) } label: {
-                                Image(systemName: "xmark").font(.system(size: 9, weight: .medium))
-                            }
-                            .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.mutedSoft))
-                        }
+                        SubstepRow(task: task, step: step)
                     }
                     if task.substeps.count < TaskItem.maxSubsteps && !task.isCompleted {
                         HStack(spacing: 8) {
@@ -829,7 +844,7 @@ struct CoreFocusTaskRow: View {
                                 .font(.system(size: 9.5, weight: .medium))
                                 .foregroundStyle(ClaudePalette.mutedSoft)
                                 .frame(width: 13)
-                            TextField("拆一个 15 分钟能完成的小交付…", text: $substepDraft)
+                            TextField("手动加一小步，或点右上「拆解」按时长自动切块…", text: $substepDraft)
                                 .textFieldStyle(.plain)
                                 .font(ClaudeTypography.bodySM)
                                 .foregroundStyle(ClaudePalette.body)
@@ -857,16 +872,141 @@ struct CoreFocusTaskRow: View {
         }
     }
 
+    @ViewBuilder
+    private var splitButton: some View {
+        Group {
+            if task.substeps.isEmpty {
+                Button { showingSplit = true } label: {
+                    Label("拆解", systemImage: "scissors").font(ClaudeTypography.caption)
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle(height: 28, compact: true))
+            } else {
+                Button { showingSplit = true } label: { Image(systemName: "scissors") }
+                    .buttonStyle(ClaudeIconButtonStyle(size: 28))
+            }
+        }
+        .help("拆解长任务：按总时长切成几轮专注")
+        .popover(isPresented: $showingSplit, arrowEdge: .bottom) {
+            TaskSplitPopover(task: task) { showingSplit = false }
+                .environment(viewModel)
+        }
+    }
+
     private var isActiveTask: Bool { viewModel.isActive && viewModel.activeFocusTaskID == task.id }
 }
 
-/// Plays "专注 15m" for a task, or shows a calm "专注中" marker when it is the running one.
+/// One substep inside `CoreFocusTaskRow`: check, title, minutes pill, ▶ focus this step (or 进行中), remove.
+private struct SubstepRow: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    let task: TaskItem
+    let step: TaskSubstep
+
+    var body: some View {
+        let isActiveStep = viewModel.isActive && viewModel.activeFocusTaskID == task.id
+            && viewModel.activeFocusSubstepID == step.id
+        HStack(spacing: 8) {
+            ClaudeCheckCircle(isOn: step.isCompleted, size: 13) {
+                viewModel.toggleSubstep(taskID: task.id, substepID: step.id)
+            }
+            Text(step.title)
+                .font(ClaudeTypography.bodySM)
+                .foregroundStyle(step.isCompleted ? ClaudePalette.mutedSoft : ClaudePalette.body)
+                .strikethrough(step.isCompleted, color: ClaudePalette.mutedSoft)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if let minutes = step.estimatedMinutes {
+                MinutesPill(minutes: minutes, dimmed: step.isCompleted)
+            }
+            if isActiveStep {
+                HStack(spacing: 4) {
+                    StatusDot(active: true)
+                    Text("进行中")
+                        .font(ClaudeTypography.caption)
+                        .foregroundStyle(ClaudePalette.accentForeground)
+                }
+                .fixedSize()
+            } else if !step.isCompleted && !task.isCompleted {
+                Button { viewModel.startFocus(task: task, substep: step) } label: {
+                    Image(systemName: "play.fill").font(.system(size: 7.5, weight: .medium))
+                }
+                .buttonStyle(ClaudeIconButtonStyle(size: 20))
+                .help("专注这一步 · \(step.estimatedMinutes ?? task.suggestedMinutes) 分钟")
+            }
+            Button { viewModel.removeSubstep(taskID: task.id, substepID: step.id) } label: {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .medium))
+            }
+            .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.mutedSoft))
+            .help("删除这一步")
+        }
+    }
+}
+
+/// Tiny monospaced "45m" capsule.
+struct MinutesPill: View {
+    let minutes: Int
+    var dimmed = false
+
+    var body: some View {
+        Text(TaskMinutesFormat.short(minutes))
+            .font(ClaudeTypography.number(10.5, weight: .medium))
+            .foregroundStyle(dimmed ? ClaudePalette.mutedSoft : ClaudePalette.muted)
+            .padding(.horizontal, 6)
+            .frame(height: 18)
+            .background(Capsule().fill(ClaudePalette.canvas))
+            .overlay(Capsule().strokeBorder(ClaudePalette.hairlineSoft, lineWidth: 1))
+            .fixedSize()
+    }
+}
+
+/// "已专注 45m / 2h" with a whisper-thin bar when the task has a total estimate.
+struct TaskLoggedProgress: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    let task: TaskItem
+
+    var body: some View {
+        let logged = viewModel.loggedSeconds(for: task.id)
+        if logged > 0 || task.estimatedTotalMinutes != nil {
+            let loggedMinutes = Int(logged / 60)
+            VStack(alignment: .leading, spacing: 4) {
+                Group {
+                    if let total = task.estimatedTotalMinutes {
+                        Text("已专注 \(TaskMinutesFormat.short(loggedMinutes)) / \(TaskMinutesFormat.short(total))")
+                    } else {
+                        Text("已专注 \(TaskMinutesFormat.short(loggedMinutes))")
+                    }
+                }
+                .font(ClaudeTypography.number(10.5))
+                .foregroundStyle(ClaudePalette.mutedSoft)
+                if let total = task.estimatedTotalMinutes {
+                    ClaudeProgressBar(value: logged / (Double(total) * 60), height: 3,
+                                      fill: ClaudePalette.primary.opacity(0.7), track: ClaudePalette.hairlineSoft)
+                        .frame(maxWidth: 180)
+                }
+            }
+        }
+    }
+}
+
+enum TaskMinutesFormat {
+    /// 45 → "45m", 120 → "2h", 90 → "1.5h", 100 → "1h40m".
+    static func short(_ minutes: Int) -> String {
+        let m = max(0, minutes)
+        if m < 60 { return "\(m)m" }
+        if m % 60 == 0 { return "\(m / 60)h" }
+        if m % 30 == 0 { return String(format: "%.1fh", Double(m) / 60) }
+        return "\(m / 60)h\(m % 60)m"
+    }
+}
+
+/// Plays "专注 45m" for a task's next round (or its suggested length), or shows a calm "专注中" marker.
 struct StartTaskFocusButton: View {
     @Environment(LabForgeViewModel.self) private var viewModel
     let task: TaskItem
     var compact = false
 
     var body: some View {
+        let target = TaskPlanningEngine.nextFocusTarget(for: task)
+        let help = target.substep.map { "专注下一步「\($0.title)」· \(target.minutes) 分钟" } ?? "专注 \(target.minutes) 分钟"
         if viewModel.isActive && viewModel.activeFocusTaskID == task.id {
             HStack(spacing: 4) {
                 StatusDot(active: true)
@@ -880,13 +1020,125 @@ struct StartTaskFocusButton: View {
                 Image(systemName: "play.fill").font(.system(size: 9, weight: .medium))
             }
             .buttonStyle(ClaudeIconButtonStyle(size: 24))
-            .help("专注 \(task.suggestedMinutes) 分钟")
+            .help(help)
         } else {
             Button { viewModel.startFocus(task: task) } label: {
-                Label("专注 \(task.suggestedMinutes)m", systemImage: "play.fill")
+                Label("专注 \(target.minutes)m", systemImage: "play.fill")
                     .font(ClaudeTypography.caption.monospacedDigit())
             }
             .buttonStyle(ClaudeSecondaryButtonStyle(height: 28, compact: true))
+            .help(help)
+        }
+    }
+}
+
+// MARK: - Long-task breakdown
+
+/// Choice pill used by the split popover / editor.
+private struct SplitChoicePill: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(ClaudeTypography.caption.monospacedDigit())
+                .foregroundStyle(isSelected ? ClaudePalette.onPrimary : ClaudePalette.body)
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(Capsule().fill(isSelected ? ClaudePalette.primary : ClaudePalette.canvas))
+                .overlay(Capsule().strokeBorder(isSelected ? Color.clear : ClaudePalette.hairline, lineWidth: 1))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+    }
+}
+
+enum TaskSplitOptions {
+    static let totals = [60, 90, 120, 150, 180, 240]
+    static let blocks = [15, 25, 30, 45]
+
+    static func defaultBlock(for task: TaskItem) -> Int {
+        guard task.estimatedTotalMinutes != nil else { return 45 }
+        let preferred = min(task.suggestedMinutes, 45)
+        return blocks.min { abs($0 - preferred) < abs($1 - preferred) } ?? 45
+    }
+}
+
+/// 「拆解长任务」: pick a total and a per-round length, preview the rounds, and split in one click.
+struct TaskSplitPopover: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    let task: TaskItem
+    let onDone: () -> Void
+    @State private var total: Int
+    @State private var block: Int
+
+    init(task: TaskItem, onDone: @escaping () -> Void) {
+        self.task = task
+        self.onDone = onDone
+        _total = State(initialValue: task.estimatedTotalMinutes ?? 120)
+        _block = State(initialValue: TaskSplitOptions.defaultBlock(for: task))
+    }
+
+    var body: some View {
+        let rounds = TaskPlanningEngine.splitMinutes(totalMinutes: total, blockMinutes: block)
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("拆解长任务")
+                    .claudeDisplay(20)
+                    .foregroundStyle(ClaudePalette.ink)
+                Text("把大任务切成顺手的专注块，一轮轮啃完")
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(ClaudePalette.muted)
+            }
+            pills("预计总时长", options: totalOptions, selection: $total)
+            pills("每轮专注时长", options: TaskSplitOptions.blocks, selection: $block)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("将拆成 \(rounds.count) 轮：\(rounds.map { "\($0)m" }.joined(separator: " + "))")
+                    .font(ClaudeTypography.bodySM.monospacedDigit())
+                    .foregroundStyle(ClaudePalette.bodyStrong)
+                Text("拆完后每轮可改名成具体小交付，中间记得休息 5 分钟。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: ClaudeRadius.sm, style: .continuous).fill(ClaudePalette.surfaceSoft))
+            HStack {
+                Button("取消", action: onDone)
+                    .buttonStyle(ClaudeTextButtonStyle())
+                Spacer()
+                Button(task.substeps.isEmpty ? "按此拆解" : "重新拆解（覆盖当前步骤）") {
+                    viewModel.splitTask(id: task.id, totalMinutes: total, blockMinutes: block)
+                    onDone()
+                }
+                .buttonStyle(ClaudePrimaryButtonStyle(height: 32))
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 320)
+        .background(ClaudePalette.canvas)
+    }
+
+    private var totalOptions: [Int] {
+        TaskSplitOptions.totals.contains(total) ? TaskSplitOptions.totals : (TaskSplitOptions.totals + [total]).sorted()
+    }
+
+    private func pills(_ label: String, options: [Int], selection: Binding<Int>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label)
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.muted)
+            ClaudeFlowLayout(spacing: 6) {
+                ForEach(options, id: \.self) { value in
+                    SplitChoicePill(title: TaskMinutesFormat.short(value), isSelected: selection.wrappedValue == value) {
+                        selection.wrappedValue = value
+                    }
+                }
+            }
         }
     }
 }
@@ -1014,13 +1266,20 @@ struct TaskEditorSheet: View {
                     }
                     .labelsHidden()
                 }
-                field("建议专注时长") {
-                    HStack(spacing: 8) {
-                        Picker("", selection: $draft.suggestedMinutes) {
-                            ForEach(minuteOptions, id: \.self) { Text("\($0)m").tag($0) }
-                        }
-                        .labelsHidden()
+            }
+            HStack(alignment: .top, spacing: 16) {
+                field("预计总时长") {
+                    Picker("", selection: $draft.estimatedTotalMinutes) {
+                        Text("不设定").tag(Int?.none)
+                        ForEach(totalOptions, id: \.self) { Text(TaskMinutesFormat.short($0)).tag(Int?.some($0)) }
                     }
+                    .labelsHidden()
+                }
+                field("单轮专注时长") {
+                    Picker("", selection: $draft.suggestedMinutes) {
+                        ForEach(minuteOptions, id: \.self) { Text("\($0)m").tag($0) }
+                    }
+                    .labelsHidden()
                 }
             }
             Toggle("设为今日核心正事", isOn: $draft.isDailyFocus)
@@ -1028,7 +1287,22 @@ struct TaskEditorSheet: View {
                 .font(ClaudeTypography.bodySM)
                 .foregroundStyle(ClaudePalette.body)
 
-            field("小步骤（最多 3 个可交付的小块）") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("小步骤 / 专注轮（最多 \(TaskItem.maxSubsteps) 个）")
+                        .font(ClaudeTypography.caption)
+                        .foregroundStyle(ClaudePalette.muted)
+                    Spacer()
+                    Button {
+                        splitDraft()
+                    } label: {
+                        Label("一键按每轮时长拆解", systemImage: "scissors")
+                    }
+                    .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+                    .help(draft.estimatedTotalMinutes == nil
+                          ? "先选预计总时长（未设定时按 2h 拆）"
+                          : "按「预计总时长 ÷ 单轮专注时长」切块，会覆盖当前小步骤")
+                }
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach($draft.substeps) { $step in
                         HStack(spacing: 8) {
@@ -1037,6 +1311,7 @@ struct TaskEditorSheet: View {
                                 .labelsHidden()
                             TextField("小步骤", text: $step.title)
                                 .claudeTextField(height: 32)
+                            if let minutes = step.estimatedMinutes { MinutesPill(minutes: minutes) }
                             Button {
                                 draft.substeps.removeAll { $0.id == step.id }
                             } label: {
@@ -1084,8 +1359,20 @@ struct TaskEditorSheet: View {
     }
 
     private var minuteOptions: [Int] {
-        let base = [5, 10, 15, 20, 25, 30, 45, 60, 90, 120]
+        let base = [15, 25, 30, 45, 60]
         return base.contains(draft.suggestedMinutes) ? base : (base + [draft.suggestedMinutes]).sorted()
+    }
+
+    private var totalOptions: [Int] {
+        let base = [30, 60, 90, 120, 150, 180, 240]
+        guard let current = draft.estimatedTotalMinutes, !base.contains(current) else { return base }
+        return (base + [current]).sorted()
+    }
+
+    private func splitDraft() {
+        let total = draft.estimatedTotalMinutes ?? 120
+        draft.estimatedTotalMinutes = total
+        draft.substeps = TaskPlanningEngine.splitIntoBlocks(totalMinutes: total, blockMinutes: draft.suggestedMinutes)
     }
 
     private func addSubstep() {

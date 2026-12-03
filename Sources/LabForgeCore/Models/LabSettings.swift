@@ -57,6 +57,8 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
     public static let defaultWeeklyTargetHours = 20.0
     public static let defaultGapMicroActions: [String] = ["精读 1 篇论文摘要", "整理 3 条文献笔记", "推进 15 分钟核心草稿"]
     public static let sleepPromptThresholdRange: ClosedRange<Int> = 0...240
+    /// `0` disables the max continuous session guard.
+    public static let maxSessionHoursRange: ClosedRange<Int> = 0...24
     public static let availableSoundNames: [String] = ["Glass", "Hero", "Pop", "Tink", "Submarine", "Purr"]
     public static let defaultSoundName = "Glass"
     public static let defaultResearcherName = "研究者"
@@ -120,6 +122,15 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
     /// Short suggestions for fragmented time between experiments.
     public var gapMicroActions: [String]
 
+    // MARK: v1.3 runaway session guard
+
+    /// Auto-close forgotten sessions (countdown long past, or unattended across midnight / past the cap).
+    public var autoStopUnattendedEnabled: Bool = true
+    /// Longest continuous session before the guard asks / auto-closes. `0` disables. Clamped to `0...24`.
+    public var maxSessionHours: Int = 8 {
+        didSet { maxSessionHours = Self.clamp(maxSessionHours, Self.maxSessionHoursRange) }
+    }
+
     public init(
         appearanceMode: AppearanceMode = .light,
         dailyTargetHours: Double = LabSettings.defaultDailyTargetHours,
@@ -143,7 +154,9 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         focusGuardEnabled: Bool = false,
         distractionAppBundleIDs: [String] = [],
         gentleWakePromptEnabled: Bool = true,
-        gapMicroActions: [String] = LabSettings.defaultGapMicroActions
+        gapMicroActions: [String] = LabSettings.defaultGapMicroActions,
+        autoStopUnattendedEnabled: Bool = true,
+        maxSessionHours: Int = 8
     ) {
         self.appearanceMode = appearanceMode
         self.dailyTargetHours = Self.clampTarget(dailyTargetHours)
@@ -168,6 +181,8 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         self.distractionAppBundleIDs = distractionAppBundleIDs
         self.gentleWakePromptEnabled = gentleWakePromptEnabled
         self.gapMicroActions = gapMicroActions
+        self.autoStopUnattendedEnabled = autoStopUnattendedEnabled
+        self.maxSessionHours = Self.clamp(maxSessionHours, Self.maxSessionHoursRange)
     }
 
     /// Daily target expressed in seconds.
@@ -202,6 +217,7 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         case hideDockIcon
         case weeklyFocusDaysTarget, defaultFocusMinutes, quickCaptureShortcutEnabled, focusGuardEnabled
         case distractionAppBundleIDs, gentleWakePromptEnabled, gapMicroActions
+        case autoStopUnattendedEnabled, maxSessionHours
     }
 
     public init(from decoder: Decoder) throws {
@@ -233,7 +249,9 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
             focusGuardEnabled: value(Bool.self, .focusGuardEnabled, defaults.focusGuardEnabled),
             distractionAppBundleIDs: value([String].self, .distractionAppBundleIDs, defaults.distractionAppBundleIDs),
             gentleWakePromptEnabled: value(Bool.self, .gentleWakePromptEnabled, defaults.gentleWakePromptEnabled),
-            gapMicroActions: value([String].self, .gapMicroActions, defaults.gapMicroActions)
+            gapMicroActions: value([String].self, .gapMicroActions, defaults.gapMicroActions),
+            autoStopUnattendedEnabled: value(Bool.self, .autoStopUnattendedEnabled, defaults.autoStopUnattendedEnabled),
+            maxSessionHours: value(Int.self, .maxSessionHours, defaults.maxSessionHours)
         )
     }
 
@@ -262,6 +280,8 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         try c.encode(distractionAppBundleIDs, forKey: .distractionAppBundleIDs)
         try c.encode(gentleWakePromptEnabled, forKey: .gentleWakePromptEnabled)
         try c.encode(gapMicroActions, forKey: .gapMicroActions)
+        try c.encode(autoStopUnattendedEnabled, forKey: .autoStopUnattendedEnabled)
+        try c.encode(maxSessionHours, forKey: .maxSessionHours)
     }
 
     static func clampTarget(_ value: Double) -> Double {

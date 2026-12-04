@@ -4,6 +4,8 @@ import Foundation
 public enum HardEventSource: String, Codable, Sendable, Equatable, Hashable {
     case manual
     case systemCalendar
+    /// Read-only events parsed from an ICS / webcal URL subscription (see `ICSParser`).
+    case icsSubscription
 
     public init(from decoder: Decoder) throws {
         let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
@@ -29,7 +31,7 @@ public struct HardEvent: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var externalEventID: String
     /// EventKit `calendarIdentifier` for `.systemCalendar` events (`""` for manual events).
     public var calendarID: String
-    /// `true` for events from read-only / subscribed Apple calendars.
+    /// `true` for events from read-only / subscribed Apple calendars. Always `true` for `.icsSubscription`.
     public var isReadOnly: Bool
     /// `true` when the system event belongs to a recurring series (including detached occurrences).
     public var isRecurring: Bool
@@ -64,14 +66,15 @@ public struct HardEvent: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.source = source
         self.externalEventID = externalEventID
         self.calendarID = calendarID
-        self.isReadOnly = isReadOnly
+        self.isReadOnly = isReadOnly || source == .icsSubscription
         self.isRecurring = isRecurring || isDetached
         self.isDetached = isDetached
         self.occurrenceStartTime = occurrenceStartTime
     }
 
     /// Manual events are always editable; system events only when their calendar allows modifications.
-    public var canEdit: Bool { source == .manual || !isReadOnly }
+    /// ICS subscription events are never editable.
+    public var canEdit: Bool { source == .manual || (source == .systemCalendar && !isReadOnly) }
 
     /// Single non-recurring events can move across calendars; recurring & detached events stay in their calendar.
     public var canMoveCalendar: Bool { source == .systemCalendar && !isReadOnly && !isRecurring && !isDetached }

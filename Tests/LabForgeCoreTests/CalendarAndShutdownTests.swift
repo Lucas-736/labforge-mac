@@ -425,3 +425,37 @@ private func tempStore() -> LabPersistenceStore {
         for id in ["lf-attention", "lf-four-walls", "lf-shutdown"] { #expect(ids.contains(id)) }
     }
 }
+
+// MARK: - Upcoming days
+
+@Suite struct UpcomingDaysTests {
+    @Test func nonEmptyDaysInOrderWithinCount() {
+        let today = d(2026, 12, 4, 15)
+        let events = [
+            ev("today", d(2026, 12, 4, 9), d(2026, 12, 4, 10)),
+            ev("d1-late", d(2026, 12, 5, 16), d(2026, 12, 5, 17)),
+            ev("d1-early", d(2026, 12, 5, 8), d(2026, 12, 5, 9)),
+            ev("d3", d(2026, 12, 7, 10), d(2026, 12, 7, 11), source: .icsSubscription),
+            ev("trip", d(2026, 12, 8), d(2026, 12, 10), allDay: true),
+            ev("d7", d(2026, 12, 11, 9), d(2026, 12, 11, 10)),
+            ev("d8", d(2026, 12, 12, 9), d(2026, 12, 12, 10)),
+        ]
+        let days = CalendarGapEngine.upcomingDays(after: today, from: events, calendar: cal)
+        #expect(days.map(\.id) == ["2026-12-05", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-11"])
+        #expect(days.map(\.date) == [d(2026, 12, 5), d(2026, 12, 7), d(2026, 12, 8), d(2026, 12, 9), d(2026, 12, 11)])
+        #expect(days[0].events.map(\.id) == ["d1-early", "d1-late"])
+        #expect(days[2].events.map(\.id) == ["trip"] && days[3].events.map(\.id) == ["trip"])
+        #expect(!days.contains { $0.events.contains { $0.id == "today" || $0.id == "d8" } })
+
+        #expect(CalendarGapEngine.upcomingDays(after: today, count: 1, from: events, calendar: cal).map(\.id) == ["2026-12-05"])
+        #expect(CalendarGapEngine.upcomingDays(after: today, count: 0, from: events, calendar: cal).isEmpty)
+        #expect(CalendarGapEngine.upcomingDays(after: today, count: -3, from: events, calendar: cal).isEmpty)
+        #expect(CalendarGapEngine.upcomingDays(after: today, from: [], calendar: cal).isEmpty)
+    }
+
+    @Test func eventSpanningIntoTomorrowAppears() {
+        let overnight = ev("night", d(2026, 12, 4, 22), d(2026, 12, 5, 2))
+        let days = CalendarGapEngine.upcomingDays(after: d(2026, 12, 4), count: 3, from: [overnight], calendar: cal)
+        #expect(days.map(\.id) == ["2026-12-05"])
+    }
+}

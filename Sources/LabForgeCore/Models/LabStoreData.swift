@@ -78,7 +78,7 @@ public struct LabStoreData: Codable, Sendable, Equatable, Hashable {
 }
 
 /// Decodes `T` or yields `nil` without failing the enclosing container.
-private struct Lossy<T: Decodable & Sendable>: Decodable, Sendable {
+struct Lossy<T: Decodable & Sendable>: Decodable, Sendable {
     let value: T?
 
     init(from decoder: Decoder) throws {

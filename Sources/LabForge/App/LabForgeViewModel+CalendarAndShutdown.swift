@@ -194,9 +194,11 @@ extension LabForgeViewModel {
 
     // MARK: Hard schedule — derived
 
-    /// Today's fixed events (system calendar when enabled + manual), all-day first, then by time.
+    /// Today's fixed events (system calendar when enabled + ICS subscriptions + manual), all-day first, then by time.
     var todayHardEvents: [HardEvent] {
-        CalendarGapEngine.events(on: now, from: (calendarIntegrationEnabled ? systemTodayEvents : []) + data.manualEvents,
+        CalendarGapEngine.events(on: now,
+                                 from: (calendarIntegrationEnabled ? systemTodayEvents : []) + icsSubscribedEvents
+                                     + data.manualEvents,
                                  calendar: calendar)
     }
 

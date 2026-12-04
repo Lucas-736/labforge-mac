@@ -185,6 +185,18 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         }
     }
 
+    // MARK: v1.4 ICS / URL calendar subscriptions
+
+    /// Read-only ICS / webcal subscriptions. Only valid http(s) URLs are kept (stored normalized),
+    /// de-duplicated by `id` and by `CalendarSubscription.canonicalURLKey` (first occurrence wins),
+    /// and capped to `CalendarSubscription.maxSubscriptions`.
+    public var icsSubscriptions: [CalendarSubscription] = [] {
+        didSet {
+            let cleaned = Self.cleanedSubscriptions(icsSubscriptions)
+            if cleaned != icsSubscriptions { icsSubscriptions = cleaned }
+        }
+    }
+
     public init(
         appearanceMode: AppearanceMode = .light,
         dailyTargetHours: Double = LabSettings.defaultDailyTargetHours,
@@ -220,7 +232,8 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         defaultWriteCalendarID: String = "",
         autoSystemFocusEnabled: Bool = false,
         focusOnShortcutName: String = LabSettings.defaultFocusOnShortcutName,
-        focusOffShortcutName: String = LabSettings.defaultFocusOffShortcutName
+        focusOffShortcutName: String = LabSettings.defaultFocusOffShortcutName,
+        icsSubscriptions: [CalendarSubscription] = []
     ) {
         self.appearanceMode = appearanceMode
         self.dailyTargetHours = Self.clampTarget(dailyTargetHours)
@@ -257,6 +270,7 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         self.autoSystemFocusEnabled = autoSystemFocusEnabled
         self.focusOnShortcutName = Self.cleanedShortcutName(focusOnShortcutName, fallback: Self.defaultFocusOnShortcutName)
         self.focusOffShortcutName = Self.cleanedShortcutName(focusOffShortcutName, fallback: Self.defaultFocusOffShortcutName)
+        self.icsSubscriptions = Self.cleanedSubscriptions(icsSubscriptions)
     }
 
     /// Daily target expressed in seconds.
@@ -296,6 +310,7 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         case shutdownEnabled, shutdownHour, shutdownMinute
         case defaultWriteCalendarID
         case autoSystemFocusEnabled, focusOnShortcutName, focusOffShortcutName
+        case icsSubscriptions
     }
 
     public init(from decoder: Decoder) throws {
@@ -339,7 +354,9 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
             defaultWriteCalendarID: value(String.self, .defaultWriteCalendarID, defaults.defaultWriteCalendarID),
             autoSystemFocusEnabled: value(Bool.self, .autoSystemFocusEnabled, defaults.autoSystemFocusEnabled),
             focusOnShortcutName: value(String.self, .focusOnShortcutName, defaults.focusOnShortcutName),
-            focusOffShortcutName: value(String.self, .focusOffShortcutName, defaults.focusOffShortcutName)
+            focusOffShortcutName: value(String.self, .focusOffShortcutName, defaults.focusOffShortcutName),
+            // Element-wise lossy decoding: one corrupt entry never drops the others.
+            icsSubscriptions: value([Lossy<CalendarSubscription>].self, .icsSubscriptions, []).compactMap(\.value)
         )
     }
 
@@ -380,6 +397,7 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         try c.encode(autoSystemFocusEnabled, forKey: .autoSystemFocusEnabled)
         try c.encode(focusOnShortcutName, forKey: .focusOnShortcutName)
         try c.encode(focusOffShortcutName, forKey: .focusOffShortcutName)
+        try c.encode(icsSubscriptions, forKey: .icsSubscriptions)
     }
 
     static func clampTarget(_ value: Double) -> Double {
@@ -406,6 +424,25 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         var seen = Set<String>()
         return ids.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    /// Valid (normalized) subscriptions, unique by `id` and canonical URL (first kept), capped at the maximum.
+    static func cleanedSubscriptions(_ items: [CalendarSubscription]) -> [CalendarSubscription] {
+        var seenIDs = Set<UUID>()
+        var seenURLs = Set<String>()
+        var out: [CalendarSubscription] = []
+        for item in items {
+            guard out.count < CalendarSubscription.maxSubscriptions else { break }
+            guard let normalized = CalendarSubscription.normalizeURL(item.urlString) else { continue }
+            let key = CalendarSubscription.canonicalURLKey(normalized)
+            guard !seenIDs.contains(item.id), !seenURLs.contains(key) else { continue }
+            seenIDs.insert(item.id)
+            seenURLs.insert(key)
+            var copy = item
+            copy.urlString = normalized
+            out.append(copy)
+        }
+        return out
     }
 
     /// Trimmed shortcut name, or `fallback` when blank.

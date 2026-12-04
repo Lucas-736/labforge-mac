@@ -50,8 +50,33 @@ enum HardEventFormat {
         let loc = event.location.trimmingCharacters(in: .whitespacesAndNewlines)
         if !loc.isEmpty { parts.append("地点：\(loc)") }
         let calName = event.calendarTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if event.source == .systemCalendar && !calName.isEmpty { parts.append("日历：\(calName)") }
+        if (event.source == .systemCalendar || event.source == .icsSubscription) && !calName.isEmpty {
+            parts.append("日历：\(calName)")
+        }
         return parts.joined(separator: " · ")
+    }
+
+    /// "明天 · 12月5日 周六" / "12月7日 周一" for an upcoming day header.
+    static func upcomingDayLabel(_ day: Date, now: Date, calendar: Calendar) -> String {
+        let weekday = day.formatted(Date.FormatStyle(locale: Locale(identifier: "zh_CN")).weekday(.abbreviated))
+        let date = "\(LabForgeViewModel.shortDate(day)) \(weekday)"
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)),
+           calendar.isDate(day, inSameDayAs: tomorrow) { return "明天 · \(date)" }
+        return date
+    }
+
+    /// Location + calendar name (Apple Calendar / ICS) + recurrence hints.
+    static func rowDetail(_ event: HardEvent) -> String? {
+        let showsCalendar = event.source == .systemCalendar || event.source == .icsSubscription
+        var parts = [event.location, showsCalendar ? event.calendarTitle : ""]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if event.isDetached {
+            parts.append("重复 · 单独场次")
+        } else if event.isRecurring {
+            parts.append("重复")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     static func displayTitle(_ event: HardEvent) -> String {
@@ -136,6 +161,7 @@ struct HardEventsCard: View {
     /// Optional parent-owned add-form binding so compact cards stay mounted while a draft is open.
     var externalIsAdding: Binding<Bool>?
     @State private var localIsAdding = false
+    @State private var showUpcoming = true
 
     private var isAdding: Bool {
         externalIsAdding?.wrappedValue ?? localIsAdding
@@ -165,6 +191,20 @@ struct HardEventsCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
+                if !viewModel.enabledICSSubscriptions.isEmpty {
+                    Button {
+                        viewModel.syncAllICSSubscriptions(userInitiated: true)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.mutedSoft))
+                    .disabled(viewModel.isAnyICSSubscriptionSyncing)
+                    .help("立即刷新课表订阅")
+                    .accessibilityLabel("立即刷新课表订阅")
+                }
                 Button {
                     setIsAdding(!isAdding)
                 } label: {
@@ -229,13 +269,24 @@ struct HardEventsCard: View {
                     .transition(.opacity)
             }
 
-            if !viewModel.calendarIntegrationEnabled && !compact {
-                Button("连接 Apple 日历（双向同步）→") { viewModel.selectedTab = .settings }
-                    .buttonStyle(ClaudeTextButtonStyle())
+            if !compact {
+                let upcoming = viewModel.upcomingHardEventDays
+                if !upcoming.isEmpty {
+                    UpcomingHardEventsSection(days: upcoming, isExpanded: $showUpcoming)
+                }
+            }
+
+            if !compact && !viewModel.calendarIntegrationEnabled {
+                Button(viewModel.enabledICSSubscriptions.isEmpty ? "连接 Apple 日历或添加 ICS 课表订阅 →"
+                                                                  : "连接 Apple 日历（双向同步）→") {
+                    viewModel.selectedTab = .settings
+                }
+                .buttonStyle(ClaudeTextButtonStyle())
             }
         }
         .claudeCard(compact ? .soft : .canvas, padding: compact ? 20 : 24)
         .animation(.easeOut(duration: 0.18), value: isAdding)
+        .animation(.easeOut(duration: 0.18), value: showUpcoming)
     }
 
     private func subtitle(events: [HardEvent], gapCount: Int) -> String {
@@ -278,10 +329,18 @@ private struct HardEventRow: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            pill(event.source == .systemCalendar ? "Apple 日历" : "手动")
-            if event.source == .systemCalendar && event.isReadOnly {
-                pill("只读")
-                    .help("此日程来自只读或订阅日历，无法修改")
+            switch event.source {
+            case .manual:
+                pill("手动")
+            case .systemCalendar:
+                pill("Apple 日历")
+                if event.isReadOnly {
+                    pill("只读")
+                        .help("此日程来自只读或订阅日历，无法修改")
+                }
+            case .icsSubscription:
+                pill("课表订阅")
+                    .help("来自只读 ICS 订阅，请在「设置」中管理订阅")
             }
             if event.canEdit {
                 iconButton("pencil", help: "编辑这条硬日程", label: "编辑 \(HardEventFormat.displayTitle(event))",
@@ -327,16 +386,106 @@ private struct HardEventRow: View {
         .accessibilityLabel(label)
     }
 
-    private var detail: String? {
-        var parts = [event.location, event.source == .systemCalendar ? event.calendarTitle : ""]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if event.isDetached {
-            parts.append("重复 · 单独场次")
-        } else if event.isRecurring {
-            parts.append("重复")
+    private var detail: String? { HardEventFormat.rowDetail(event) }
+}
+
+// MARK: - Upcoming 7 days (read-only preview)
+
+/// Collapsible read-only preview of the next 7 days' fixed anchors (no actions, no checkboxes).
+private struct UpcomingHardEventsSection: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    let days: [CalendarGapEngine.DaySchedule]
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        let total = days.reduce(0) { $0 + $1.events.count }
+        VStack(alignment: .leading, spacing: 10) {
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+            Button {
+                isExpanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .foregroundStyle(ClaudePalette.mutedSoft)
+                    Text("近期安排（未来 \(LabForgeViewModel.upcomingDayCount) 天）")
+                        .font(ClaudeTypography.titleSM)
+                        .foregroundStyle(ClaudePalette.ink)
+                    Spacer(minLength: 8)
+                    Text("\(days.count) 天 · \(total) 场")
+                        .font(ClaudeTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(ClaudePalette.mutedSoft)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isExpanded ? "收起近期安排" : "展开近期安排")
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(days) { day in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(HardEventFormat.upcomingDayLabel(day.date, now: viewModel.now, calendar: viewModel.calendar))
+                                .font(ClaudeTypography.caption)
+                                .foregroundStyle(ClaudePalette.muted)
+                            VStack(spacing: 0) {
+                                ForEach(Array(day.events.enumerated()), id: \.element.id) { index, event in
+                                    if index > 0 { ClaudeDivider(color: ClaudePalette.hairlineSoft) }
+                                    row(event, on: day.date)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+                                .fill(ClaudePalette.surfaceSoft))
+                            .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+                                .strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+                        }
+                    }
+                }
+                .transition(.opacity)
+            }
         }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func row(_ event: HardEvent, on day: Date) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(timeLabel(event, on: day))
+                .font(ClaudeTypography.number(12, weight: .medium))
+                .foregroundStyle(ClaudePalette.body)
+                .lineLimit(1)
+                .frame(width: 92, alignment: .leading)
+            Text(HardEventFormat.displayTitle(event))
+                .font(ClaudeTypography.bodySM)
+                .foregroundStyle(ClaudePalette.ink)
+                .lineLimit(1)
+                .layoutPriority(1)
+            if let detail = HardEventFormat.rowDetail(event) {
+                Text(detail)
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 7)
+        .help(HardEventFormat.detailedSummary(event, now: viewModel.now, calendar: viewModel.calendar))
+    }
+
+    /// Cross-day timed events show "起 08:00" / "至 10:00" on the days they continue across.
+    private func timeLabel(_ event: HardEvent, on day: Date) -> String {
+        let calendar = viewModel.calendar
+        guard !event.isAllDay else { return "全天" }
+        let startsToday = calendar.isDate(event.startTime, inSameDayAs: day)
+        let endsToday = calendar.isDate(event.endTime, inSameDayAs: day)
+            || calendar.startOfDay(for: event.endTime) == calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: day))
+                && event.endTime == calendar.startOfDay(for: event.endTime)
+        if startsToday && endsToday { return HardEventFormat.timeRange(event) }
+        if startsToday { return "\(LabForgeViewModel.timeString(event.startTime)) 起" }
+        if endsToday { return "至 \(LabForgeViewModel.timeString(event.endTime))" }
+        return "进行中"
     }
 }
 

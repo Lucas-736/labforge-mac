@@ -458,7 +458,7 @@ private struct DataSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ClaudeCardHeader(title: "数据备份与恢复", subtitle: "所有记录只保存在本机，JSON 格式，原子写入；CSV 便于在 Excel / Numbers 中分析。")
+            ClaudeCardHeader(title: "数据备份与恢复", subtitle: "所有记录只保存在本机，JSON 格式（含已配置的 ICS 订阅链接），原子写入；CSV 便于在 Excel / Numbers 中分析。")
             HStack(spacing: 10) {
                 Image(systemName: "doc.text")
                     .foregroundStyle(ClaudePalette.primary)
@@ -819,6 +819,9 @@ private struct CalendarWallShutdownSection: View {
             }
             ClaudeDivider(color: ClaudePalette.hairlineSoft)
 
+            ICSSubscriptionsBlock()
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
             SettingsRow(icon: "square.dashed", title: "单任务「四堵墙」隔离模式",
                         detail: "专注进行中只显示当前这一件事，杂念按 \(GlobalHotKeyService.quickCaptureShortcutLabel) 先存起来，可随时暂时展开") {
                 Toggle("", isOn: $vm.singleTaskWallModeEnabled)
@@ -860,6 +863,214 @@ private struct CalendarWallShutdownSection: View {
         case .authorized where viewModel.calendarIntegrationEnabled: return .ok
         case .unavailable, .denied, .restricted, .writeOnly, .error: return .warn
         default: return .neutral
+        }
+    }
+}
+
+// MARK: - ICS / URL calendar subscriptions
+
+/// Read-only ICS / webcal timetable subscriptions: list, enable, sync, remove and add.
+private struct ICSSubscriptionsBlock: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsRow(icon: "link.circle", title: "ICS / 课表订阅（只读自动同步）",
+                        detail: "粘贴在线 .ics / webcal:// 课表链接（如 GitHub Pages、教务或 WakeUp 导出），不依赖 Apple 日历，自动同步为硬日程并本地缓存") {
+                if !viewModel.enabledICSSubscriptions.isEmpty {
+                    Button(viewModel.isAnyICSSubscriptionSyncing ? "同步中…" : "全部同步") {
+                        viewModel.syncAllICSSubscriptions(userInitiated: true)
+                    }
+                    .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
+                    .disabled(viewModel.isAnyICSSubscriptionSyncing)
+                    .fixedSize()
+                }
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                let subscriptions = viewModel.icsSubscriptions
+                if !subscriptions.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(subscriptions.enumerated()), id: \.element.id) { index, sub in
+                            if index > 0 { ClaudeDivider(color: ClaudePalette.hairlineSoft) }
+                            ICSSubscriptionRow(subscription: sub)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+                    .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+                        .strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+                }
+                if subscriptions.count < CalendarSubscription.maxSubscriptions {
+                    ICSSubscriptionAddBox()
+                }
+                Text("订阅为只读：日程请在原课表 / 日历中修改；同步失败时保留上次缓存，离线也能看到课表。")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, 44)
+        }
+    }
+}
+
+private struct ICSSubscriptionRow: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    let subscription: CalendarSubscription
+    @State private var isRenaming = false
+    @State private var renameText = ""
+
+    var body: some View {
+        let state = viewModel.icsSyncState(for: subscription.id)
+        HStack(spacing: 10) {
+            Circle()
+                .fill(dotColor(state))
+                .frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(viewModel.icsDisplayName(for: subscription))
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(subscription.isEnabled ? ClaudePalette.ink : ClaudePalette.muted)
+                    .lineLimit(1)
+                Text(statusLine(state))
+                    .font(ClaudeTypography.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(isFailed(state) && subscription.isEnabled ? ClaudePalette.error : ClaudePalette.mutedSoft)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            Toggle("", isOn: Binding(get: { subscription.isEnabled },
+                                     set: { viewModel.setICSSubscriptionEnabled(id: subscription.id, enabled: $0) }))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(ClaudePalette.primary)
+                .labelsHidden()
+                .accessibilityLabel("启用订阅 \(viewModel.icsDisplayName(for: subscription))")
+            iconButton("arrow.clockwise", help: "立即同步这个订阅", label: "同步 \(viewModel.icsDisplayName(for: subscription))") {
+                viewModel.syncICSSubscription(id: subscription.id, userInitiated: true)
+            }
+            .disabled(!subscription.isEnabled || state == .syncing)
+            iconButton("xmark", help: "移除这个订阅（不影响原日历）", label: "移除 \(viewModel.icsDisplayName(for: subscription))") {
+                viewModel.removeICSSubscription(id: subscription.id)
+            }
+        }
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button("重命名…") {
+                renameText = subscription.name.isEmpty ? viewModel.icsDisplayName(for: subscription) : subscription.name
+                isRenaming = true
+            }
+            Button("复制订阅链接") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(subscription.urlString, forType: .string)
+            }
+        }
+        .alert("重命名订阅", isPresented: $isRenaming) {
+            TextField("名称（留空自动读取日历名）", text: $renameText)
+            Button("保存") { viewModel.renameICSSubscription(id: subscription.id, name: renameText) }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func isFailed(_ state: LabForgeViewModel.ICSSyncState) -> Bool {
+        if case .failed = state { return true }
+        return false
+    }
+
+    private func dotColor(_ state: LabForgeViewModel.ICSSyncState) -> Color {
+        guard subscription.isEnabled else { return ClaudePalette.mutedSoft }
+        switch state {
+        case .synced: return ClaudePalette.success
+        case .syncing: return ClaudePalette.accentAmber
+        case .failed: return ClaudePalette.error
+        case .idle: return ClaudePalette.mutedSoft
+        }
+    }
+
+    private func statusLine(_ state: LabForgeViewModel.ICSSyncState) -> String {
+        let host = URLComponents(string: subscription.urlString)?.host ?? subscription.urlString
+        guard subscription.isEnabled else { return "\(host) · 已暂停" }
+        switch state {
+        case .idle: return "\(host) · 尚未同步"
+        case .syncing: return "\(host) · 同步中…"
+        case .synced(let date, let count, let cached):
+            return cached
+                ? "\(host) · \(relative(date)) · \(count) 场"
+                : "\(host) · \(relative(date)) · \(count) 场 · 离线缓存写入失败"
+        case .failed(let message): return message
+        }
+    }
+
+    private func relative(_ date: Date) -> String {
+        let now = viewModel.now
+        let age = now.timeIntervalSince(date)
+        if age < 60 { return "刚刚同步" }
+        if age < 3600 { return "\(Int(age / 60)) 分钟前同步" }
+        let time = LabForgeViewModel.timeString(date)
+        if viewModel.calendar.isDate(date, inSameDayAs: now) { return "今天 \(time) 同步" }
+        return "\(LabForgeViewModel.shortDate(date)) \(time) 同步"
+    }
+
+    private func iconButton(_ systemImage: String, help: String, label: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(ClaudePalette.muted)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(label)
+    }
+}
+
+private struct ICSSubscriptionAddBox: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    @State private var urlText = ""
+    @State private var nameText = ""
+    @State private var errorText: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("添加订阅")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.muted)
+            TextField("https://…/calendar.ics 或 webcal://…", text: $urlText)
+                .claudeTextField(height: 36)
+                .onSubmit(add)
+            HStack(spacing: 8) {
+                TextField("名称（可选，留空自动读取日历名）", text: $nameText)
+                    .claudeTextField(height: 36)
+                    .onSubmit(add)
+                Button("添加并同步", action: add)
+                    .buttonStyle(ClaudeSecondaryButtonStyle(height: 36, compact: true))
+                    .disabled(urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .fixedSize()
+            }
+            if let errorText {
+                Text(errorText)
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.error)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+        .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+            .strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+        .onChange(of: urlText) { _, _ in errorText = nil }
+    }
+
+    private func add() {
+        if let error = viewModel.addICSSubscription(url: urlText, name: nameText) {
+            errorText = error
+        } else {
+            urlText = ""
+            nameText = ""
+            errorText = nil
         }
     }
 }

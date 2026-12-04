@@ -146,6 +146,13 @@ final class LabForgeViewModel {
     private(set) var systemCalendars: [CalendarSyncService.SystemCalendarInfo] = []
     /// Today's system calendar events (never persisted in `records.json`).
     private(set) var systemTodayEvents: [HardEvent] = []
+    /// Apple Calendar events for the next 7 days (enabled & authorized only; never persisted).
+    private(set) var systemUpcomingEvents: [HardEvent] = []
+    /// v1.4 ICS subscriptions: last parsed feed per subscription (mirrors `ics-cache.json`, never in `records.json`).
+    /// Mutated only by `LabForgeViewModel+ICSSubscriptions.swift`.
+    var icsCachedFeeds: [UUID: ICSSubscriptionService.CachedSubscriptionFeed] = [:]
+    /// Per-subscription sync status. Mutated only by `LabForgeViewModel+ICSSubscriptions.swift`.
+    var icsSyncStates: [UUID: ICSSyncState] = [:]
     /// Hosted at `MainWorkbenchView` so compact cards disappearing on sync never tear down active sheets/dialogs.
     var editingHardEvent: HardEvent?
     var pendingDeleteHardEvent: HardEvent?
@@ -205,11 +212,16 @@ final class LabForgeViewModel {
     @ObservationIgnored private var pendingSaveTask: Task<Void, Never>?
     @ObservationIgnored private var observerTokens: [(NotificationCenter, NSObjectProtocol)] = []
     @ObservationIgnored private var lastDayKey: String
-    @ObservationIgnored private var isShutDown = false
+    @ObservationIgnored private(set) var isShutDown = false
     @ObservationIgnored private var writesBlocked = false
     @ObservationIgnored private var reminderTask: Task<Void, Never>?
     @ObservationIgnored private var notificationStatusTask: Task<Void, Never>?
     @ObservationIgnored private let calendarService = CalendarSyncService()
+    @ObservationIgnored let icsService = ICSSubscriptionService()
+    @ObservationIgnored var icsSyncTasks: [UUID: Task<Void, Never>] = [:]
+    /// Last ICS fetch attempt per subscription (failure back-off for background syncs).
+    @ObservationIgnored var icsLastAttemptAt: [UUID: Date] = [:]
+    @ObservationIgnored var icsPeriodicRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var calendarRequestTask: Task<Void, Never>?
     @ObservationIgnored private var isObservingCalendarChanges = false
     @ObservationIgnored private var shutdownReminderTask: Task<Void, Never>?
@@ -271,6 +283,7 @@ final class LabForgeViewModel {
         // With no running session this turns off a Focus left on by a previous launch (even if auto-focus was disabled).
         reconcileFocusState()
         evaluateTimers(forceGuard: true)
+        loadICSSubscriptionCache(storeLoadedCleanly: startupMessage == nil && !writesBlocked)
         updateTicker()
         refreshServiceStatuses()
         if data.settings.autoSystemFocusEnabled { refreshInstalledShortcuts() }
@@ -294,6 +307,8 @@ final class LabForgeViewModel {
         shutdownReminderTask = nil
         calendarService.shutdown()
         isObservingCalendarChanges = false
+        cancelAllICSSyncTasks()
+        icsService.shutdown()
         // A running session survives relaunch, so Focus is intentionally left as-is here.
         shortcutsRefreshTask?.cancel()
         shortcutsRefreshTask = nil
@@ -449,6 +464,8 @@ final class LabForgeViewModel {
             lastDayKey = key
             currentQuote = QuoteLibrary.dailyQuote(for: date, calendar: calendar)
             refreshCalendarSync()
+            reparseCachedICSFeedsIfNeeded()
+            syncAllICSSubscriptions(userInitiated: false, onlyIfStale: true)
         }
     }
 
@@ -497,14 +514,23 @@ final class LabForgeViewModel {
                 self.restartTicker()
                 self.refreshServiceStatuses()
                 self.refreshCalendarSync()
+                self.syncAllICSSubscriptions(userInitiated: false, onlyIfStale: true)
                 if self.data.settings.autoSystemFocusEnabled || self.selectedTab == .settings {
                     self.refreshInstalledShortcuts()
                 }
             }
         }))
-        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange] {
+        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemClockDidChange] {
             observerTokens.append((center, center.addObserver(forName: name, object: nil, queue: .main, using: handler)))
         }
+        observerTokens.append((center, center.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isShutDown else { return }
+                self.restartTicker()
+                self.refreshCalendarSync()
+                self.reparseCachedICSFeedsIfNeeded()
+            }
+        }))
     }
 
     // MARK: Derived — sessions & time
@@ -1481,6 +1507,7 @@ final class LabForgeViewModel {
         evaluateTimers(forceGuard: true)
         awayMark = nil
         updateTicker()
+        syncAllICSSubscriptions(userInitiated: false, onlyIfStale: true)
     }
 
     /// Runs `RunawaySessionGuard` against the live session and applies its decision.
@@ -1881,11 +1908,17 @@ final class LabForgeViewModel {
         let alert = NSAlert()
         alert.messageText = "如何导入这份备份？"
         var details = "备份包含 \(imported.sessions.count) 条打卡记录、\(imported.tasks.count) 条事项、\(imported.sparkNotes.count) 条闪念便条"
-        details += imported.manualEvents.isEmpty ? "。" : "、\(imported.manualEvents.count) 条手动硬日程。"
+        if !imported.manualEvents.isEmpty {
+            details += "、\(imported.manualEvents.count) 条手动硬日程"
+        }
+        if !imported.settings.icsSubscriptions.isEmpty {
+            details += "、\(imported.settings.icsSubscriptions.count) 个 ICS 订阅链接"
+        }
+        details += "。"
         if backup.skippedEntries > 0 {
             details += "\n注意：备份中有 \(backup.skippedEntries) 条格式异常的条目已被跳过。"
         }
-        details += "\n\n「合并」：按记录 ID 去重，保留较新的版本，当前设置不变。\n「覆盖」：用备份完整替换当前全部数据（不可撤销）。"
+        details += "\n\n「合并」：按记录 ID 去重，保留较新的版本，当前设置与订阅不变。\n「覆盖」：用备份完整替换当前全部数据与设置（不可撤销），恢复其中的 ICS 订阅链接并自动同步已启用的订阅。"
         alert.informativeText = details
         alert.addButton(withTitle: "合并")
         alert.addButton(withTitle: "覆盖")
@@ -1928,6 +1961,7 @@ final class LabForgeViewModel {
             syncFocusGuard()
             refreshServiceStatuses()
             refreshCalendarSync()
+            reloadICSSubscriptionsAfterRestore()
             syncShutdownReminder(showFeedback: false)
             if data.settings.autoSystemFocusEnabled {
                 refreshInstalledShortcuts()
@@ -1953,6 +1987,7 @@ final class LabForgeViewModel {
         if calendarAccessStatus != status { calendarAccessStatus = status }
         guard data.settings.calendarIntegrationEnabled, status == .authorized else {
             if !systemTodayEvents.isEmpty { systemTodayEvents = [] }
+            if !systemUpcomingEvents.isEmpty { systemUpcomingEvents = [] }
             if status != .authorized, !systemCalendars.isEmpty { systemCalendars = [] }
             calendarService.stopObservingChanges()
             isObservingCalendarChanges = false
@@ -1964,6 +1999,10 @@ final class LabForgeViewModel {
         let events = calendarService.fetchEvents(for: now, calendarIDs: ids.isEmpty ? nil : Set(ids), calendar: calendar)
             .map(Self.hardEvent(from:))
         if events != systemTodayEvents { systemTodayEvents = events }
+        let upcoming = calendarService.fetchUpcomingEvents(after: now, days: Self.upcomingDayCount,
+                                                           calendarIDs: ids.isEmpty ? nil : Set(ids), calendar: calendar)
+            .map(Self.hardEvent(from:))
+        if upcoming != systemUpcomingEvents { systemUpcomingEvents = upcoming }
         if let prompt = hiddenWrittenCalendarPrompt,
            ids.isEmpty || ids.contains(prompt.id) || !calendars.contains(where: { $0.id == prompt.id }) {
             hiddenWrittenCalendarPrompt = nil
@@ -2117,6 +2156,11 @@ final class LabForgeViewModel {
                          allowOverwriteExternalChanges: Bool = false) -> HardEventSaveResult {
         guard !isShutDown else { return .failed("应用正在关闭。") }
         switch event.source {
+        case .icsSubscription:
+            let msg = "课表订阅中的日程为只读，请在原日历中修改。"
+            show(msg, .error)
+            return .failed(msg)
+
         case .manual:
             if let error = updateManualHardEventResult(id: event.id, title: title, location: location, schedule: schedule) {
                 return .failed(error)
@@ -2175,6 +2219,11 @@ final class LabForgeViewModel {
                          span: CalendarSyncService.RecurrenceEditSpan = .thisEvent) -> HardEventDeleteResult {
         guard !isShutDown else { return .failed("应用正在关闭。") }
         switch event.source {
+        case .icsSubscription:
+            let msg = "课表订阅中的日程为只读，请在原日历中删除。"
+            show(msg, .error)
+            return .failed(msg)
+
         case .manual:
             guard data.manualEvents.contains(where: { $0.id == event.id }) else {
                 return .failed("找不到这条硬日程，可能已被删除。")

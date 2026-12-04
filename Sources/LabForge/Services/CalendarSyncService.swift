@@ -293,6 +293,44 @@ final class CalendarSyncService {
             }
     }
 
+    /// Events overlapping the `days` calendar days after `day` (`[nextDayStart, endDayStart)`), using one
+    /// EventKit predicate and DST-safe day bounds. Same calendar filter and cancelled-event skipping as `fetchEvents(for:)`.
+    func fetchUpcomingEvents(after day: Date, days: Int = 7, calendarIDs: Set<String>?,
+                             calendar: Calendar = .current) -> [SystemCalendarEvent] {
+        guard days > 0, currentStatus() == .authorized, let store else { return [] }
+        let (_, nextDayStart) = CalendarGapEngine.dayBounds(for: day, calendar: calendar)
+        var cursor = nextDayStart
+        for _ in 0..<days {
+            cursor = CalendarGapEngine.dayBounds(for: cursor, calendar: calendar).1
+        }
+        let endDayStart = cursor
+        guard endDayStart > nextDayStart else { return [] }
+
+        let allCalendars = store.calendars(for: .event)
+        let selected: [EKCalendar]
+        if let calendarIDs, !calendarIDs.isEmpty {
+            selected = allCalendars.filter { calendarIDs.contains($0.calendarIdentifier) }
+        } else {
+            selected = allCalendars.filter { !Self.isSubscribed($0) }
+        }
+        guard !selected.isEmpty else { return [] }
+
+        let predicate = store.predicateForEvents(withStart: nextDayStart, end: endDayStart, calendars: selected)
+        return store.events(matching: predicate)
+            .compactMap { event -> SystemCalendarEvent? in
+                guard event.status != .canceled,
+                      let start = event.startDate, let end = event.endDate else { return nil }
+                let overlaps = end <= start
+                    ? (start >= nextDayStart && start < endDayStart)
+                    : (end > nextDayStart && start < endDayStart)
+                guard overlaps else { return nil }
+                return Self.snapshot(of: event)
+            }
+            .sorted { lhs, rhs in
+                lhs.startTime != rhs.startTime ? lhs.startTime < rhs.startTime : lhs.id < rhs.id
+            }
+    }
+
     // MARK: - Pure write-calendar resolution (usable on cached lists without querying EventKit)
 
     /// Resolves the automatic write target purely from a pre-fetched list of calendars.

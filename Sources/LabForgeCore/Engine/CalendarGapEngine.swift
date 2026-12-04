@@ -72,6 +72,42 @@ public enum CalendarGapEngine: Sendable {
         }
     }
 
+    // MARK: Upcoming days
+
+    /// Events for one upcoming calendar day.
+    public struct DaySchedule: Sendable, Equatable, Identifiable {
+        /// `yyyy-MM-dd` date key.
+        public var id: String
+        /// `startOfDay` of the day.
+        public var date: Date
+        /// Sorted like `events(on:from:calendar:)`.
+        public var events: [HardEvent]
+
+        public init(id: String, date: Date, events: [HardEvent]) {
+            self.id = id
+            self.date = date
+            self.events = events
+        }
+    }
+
+    /// Non-empty schedules for the `count` calendar days after `day` (today excluded), chronological.
+    /// Multi-day events appear on every day they overlap.
+    public static func upcomingDays(after day: Date, count: Int = 7, from allEvents: [HardEvent],
+                                    calendar: Calendar = .current) -> [DaySchedule] {
+        guard count > 0, !allEvents.isEmpty else { return [] }
+        let start = calendar.startOfDay(for: day)
+        var out: [DaySchedule] = []
+        for offset in 1...count {
+            guard let shifted = calendar.date(byAdding: .day, value: offset, to: start) else { continue }
+            let target = calendar.startOfDay(for: shifted)
+            let dayEvents = events(on: target, from: allEvents, calendar: calendar)
+            guard !dayEvents.isEmpty else { continue }
+            out.append(DaySchedule(id: CalendarDayHelper.dateKey(for: target, calendar: calendar),
+                                   date: target, events: dayEvents))
+        }
+        return out
+    }
+
     // MARK: Next event
 
     /// The ongoing timed event today (earliest-ending wins), else the earliest upcoming one today.
@@ -223,7 +259,7 @@ public enum CalendarGapEngine: Sendable {
 
     // MARK: Helpers
 
-    static func dayBounds(for day: Date, calendar: Calendar) -> (Date, Date) {
+    public static func dayBounds(for day: Date, calendar: Calendar) -> (Date, Date) {
         let start = calendar.startOfDay(for: day)
         let next = calendar.dateInterval(of: .day, for: start)?.end
             ?? calendar.date(byAdding: .day, value: 1, to: start)

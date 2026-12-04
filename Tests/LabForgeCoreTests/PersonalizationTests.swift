@@ -27,7 +27,8 @@ import Testing
         let s = data.settings
         #expect(s.appearanceMode == .dark && s.dailyTargetHours == 6.0 && s.reminderEnabled && s.reminderHour == 8 && s.reminderMinute == 30)
         #expect(s.researcherName == "" && s.labName == "" && s.researchFocus == "")
-        #expect(s.weeklyTargetHours == 40.0)
+        // v1 files have no weekly key → v1.2 default (Peak 4 Hours × 5 days).
+        #expect(s.weeklyTargetHours == 20.0)
         #expect(s.menuBarStyle == .full)
         #expect(s.soundEnabled && s.soundName == "Glass")
         #expect(s.globalShortcutEnabled)
@@ -42,7 +43,7 @@ import Testing
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(Self.v1JSON.utf8).write(to: url)
         let loaded = try LabPersistenceStore(fileURL: url).load()
-        #expect(loaded.sessions.count == 2 && loaded.settings.weeklyTargetHours == 40.0)
+        #expect(loaded.sessions.count == 2 && loaded.settings.weeklyTargetHours == 20.0)
     }
 
     @Test func newFieldsRoundTrip() throws {
@@ -91,21 +92,21 @@ import Testing
     @Test func newDefaults() {
         let s = LabSettings()
         #expect(s.researcherName.isEmpty && s.labName.isEmpty && s.researchFocus.isEmpty)
-        #expect(s.weeklyTargetHours == 40.0 && s.weeklyTargetSeconds == 40.0 * 3600.0)
+        #expect(s.weeklyTargetHours == 20.0 && s.weeklyTargetSeconds == 20.0 * 3600.0)
         #expect(s.menuBarStyle == .full && s.soundEnabled && s.soundName == "Glass" && s.globalShortcutEnabled)
         #expect(s.sleepPromptThresholdMinutes == 30 && s.sleepPromptEnabled)
         #expect(LabSettings.availableSoundNames == ["Glass", "Hero", "Pop", "Tink", "Submarine", "Purr"])
-        #expect(LabSettings.weeklyTargetRange == 5.0...112.0)
+        #expect(LabSettings.weeklyTargetRange == 2.0...112.0)
     }
 
     @Test func weeklyTargetClamping() {
-        #expect(LabSettings(weeklyTargetHours: 1).weeklyTargetHours == 5.0)
+        #expect(LabSettings(weeklyTargetHours: 1).weeklyTargetHours == 2.0)
         #expect(LabSettings(weeklyTargetHours: 500).weeklyTargetHours == 112.0)
-        #expect(LabSettings(weeklyTargetHours: .nan).weeklyTargetHours == 40.0)
-        #expect(LabSettings(weeklyTargetHours: .infinity).weeklyTargetHours == 40.0)
+        #expect(LabSettings(weeklyTargetHours: .nan).weeklyTargetHours == 20.0)
+        #expect(LabSettings(weeklyTargetHours: .infinity).weeklyTargetHours == 20.0)
         var s = LabSettings()
         s.weeklyTargetHours = 0
-        #expect(s.weeklyTargetHours == 5.0)
+        #expect(s.weeklyTargetHours == 2.0)
         s.weeklyTargetHours = 60.5
         #expect(s.weeklyTargetHours == 60.5 && s.weeklyTargetSeconds == 60.5 * 3600.0)
     }

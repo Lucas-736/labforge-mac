@@ -12,6 +12,7 @@ final class LabForgeAppDelegate: NSObject, NSApplicationDelegate {
     var openDashboard: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        viewModel.showDashboardHandler = { [weak self] in self?.showDashboard() }
         viewModel.applicationDidFinishLaunching()
     }
 

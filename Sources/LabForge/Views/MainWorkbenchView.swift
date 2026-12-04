@@ -22,6 +22,17 @@ struct MainWorkbenchView: View {
                 ToastOverlay(toast: viewModel.toast, dismiss: viewModel.dismissToast)
                     .padding(.top, 16)
             }
+            .sheet(isPresented: $vm.isShutdownSheetPresented) {
+                ShutdownRitualSheet()
+                    .environment(viewModel)
+                    .preferredColorScheme(viewModel.preferredColorScheme)
+            }
+            .sheet(item: $vm.editingHardEvent) { event in
+                HardEventEditorSheet(event: event)
+                    .environment(viewModel)
+                    .preferredColorScheme(viewModel.preferredColorScheme)
+            }
+            .hardEventDeleteConfirmation($vm.pendingDeleteHardEvent, notice: $vm.pendingDeleteHardEventNotice)
         }
         .background(ClaudePalette.canvas)
         .sheet(isPresented: $vm.isReportSheetPresented) {
@@ -35,6 +46,7 @@ struct MainWorkbenchView: View {
     private var content: some View {
         switch viewModel.selectedTab {
         case .today: TodayDashboardView()
+        case .plan: PlanAndMatrixView()
         case .heatmap: HeatmapView()
         case .ranks: RanksAndBadgesView()
         case .history: HistoryView()
@@ -65,7 +77,7 @@ private struct SidebarView: View {
 
             VStack(spacing: 4) {
                 ForEach(WorkbenchTab.allCases) { tab in
-                    SidebarTabButton(tab: tab, isSelected: viewModel.selectedTab == tab) {
+                    SidebarTabButton(tab: tab, isSelected: viewModel.selectedTab == tab, indicator: indicator(for: tab)) {
                         viewModel.selectedTab = tab
                     }
                 }
@@ -80,7 +92,8 @@ private struct SidebarView: View {
                 HStack(spacing: 8) {
                     StatusDot(active: viewModel.isActive)
                     Text(viewModel.isActive
-                         ? "进行中 · \(DurationFormatter.liveTimer(viewModel.activeElapsedSeconds))"
+                         ? (viewModel.activeRemainingSeconds.map { "剩 \(LabForgeViewModel.countdownString($0))" }
+                           ?? "进行中 · \(DurationFormatter.liveTimer(viewModel.activeElapsedSeconds))")
                          : (viewModel.todaySessions.isEmpty ? "今日待打卡" : "今日 \(DurationFormatter.menuBarDuration(viewModel.todayTotalSeconds))"))
                         .font(ClaudeTypography.number(12, weight: .medium))
                         .foregroundStyle(ClaudePalette.body)
@@ -111,6 +124,18 @@ private struct SidebarView: View {
         }
         .frame(maxHeight: .infinity)
         .background(ClaudePalette.surfaceSoft)
+    }
+}
+
+extension SidebarView {
+    /// Quiet sidebar hint: today's core-task progress, plus a dot when spark notes wait.
+    fileprivate func indicator(for tab: WorkbenchTab) -> SidebarTabButton.Indicator? {
+        guard tab == .plan else { return nil }
+        let tasks = viewModel.dailyFocusTasks
+        let notes = viewModel.unresolvedSparkNotes.count
+        guard !tasks.isEmpty || notes > 0 else { return nil }
+        return .init(text: tasks.isEmpty ? nil : "\(tasks.filter(\.isCompleted).count)/\(tasks.count)",
+                     hasPendingNotes: notes > 0)
     }
 }
 
@@ -170,8 +195,14 @@ private struct ResearcherProfileBadge: View {
 
 /// `category-tab` / `category-tab-active` — warm pill, never system blue.
 private struct SidebarTabButton: View {
+    struct Indicator {
+        let text: String?
+        let hasPendingNotes: Bool
+    }
+
     let tab: WorkbenchTab
     let isSelected: Bool
+    var indicator: Indicator? = nil
     let action: () -> Void
 
     var body: some View {
@@ -185,6 +216,19 @@ private struct SidebarTabButton: View {
                     .font(ClaudeTypography.navLink)
                     .foregroundStyle(isSelected ? ClaudePalette.ink : ClaudePalette.muted)
                 Spacer()
+                if let indicator {
+                    if let text = indicator.text {
+                        Text(text)
+                            .font(ClaudeTypography.number(11, weight: .medium))
+                            .foregroundStyle(ClaudePalette.mutedSoft)
+                    }
+                    if indicator.hasPendingNotes {
+                        Circle()
+                            .fill(ClaudePalette.primary.opacity(0.7))
+                            .frame(width: 5, height: 5)
+                            .help("有待处理的闪念便条")
+                    }
+                }
             }
             .padding(.horizontal, 12)
             .frame(height: 36)

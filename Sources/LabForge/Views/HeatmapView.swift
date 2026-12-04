@@ -21,7 +21,7 @@ struct HeatmapView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 ClaudePageHeader(eyebrow: "Research Footprint", title: "365 天科研足迹",
-                                 subtitle: "每一格都是一天，颜色越深，铸下的时间越多。")
+                                 subtitle: "每一格都是一天，颜色按每日目标 \(DurationFormatter.shortHours(viewModel.dailyTargetSeconds)) 的完成比例加深。")
 
                 HStack(spacing: 14) {
                     ClaudeStatTile(label: "年度总时长", value: String(format: "%.1f h", yearSeconds / 3600),
@@ -123,10 +123,19 @@ struct HeatmapView: View {
                     lockedDayID = lockedDayID == day.id ? nil : day.id
                 }
                 .accessibilityAddTraits(.isButton)
-                .help("\(LabForgeViewModel.chineseDate(day.date, weekday: false)) · \(DurationFormatter.humanReadable(day.totalSeconds))")
+                .help("\(LabForgeViewModel.chineseDate(day.date, weekday: false)) · \(DurationFormatter.humanReadable(day.totalSeconds)) · \(targetText(day.totalSeconds))")
         } else {
             Color.clear.frame(width: cell, height: cell)
         }
+    }
+
+    /// Share of the daily target, e.g. "目标 4.0h 的 62%" / "已达成 4.0h 目标".
+    private func targetText(_ seconds: TimeInterval) -> String {
+        let target = viewModel.dailyTargetSeconds
+        guard target > 0 else { return "" }
+        let target4 = DurationFormatter.shortHours(target)
+        if seconds >= target { return "已达成 \(target4) 目标" }
+        return "目标 \(target4) 的 \(Int((seconds / target * 100).rounded()))%"
     }
 
     private func monthLabels(_ grid: [[HeatmapDay?]]) -> [Int: String] {
@@ -185,6 +194,9 @@ struct HeatmapView: View {
             Text(day.totalSeconds > 0 ? DurationFormatter.humanReadable(day.totalSeconds) : "无打卡")
                 .font(ClaudeTypography.number(13, weight: .medium))
                 .foregroundStyle(ClaudePalette.body)
+            Text(targetText(day.totalSeconds))
+                .font(ClaudeTypography.number(13))
+                .foregroundStyle(ClaudePalette.muted)
             Text("\(day.sessionCount) 段实验")
                 .font(ClaudeTypography.number(13))
                 .foregroundStyle(ClaudePalette.muted)
@@ -333,10 +345,16 @@ private struct WeeklyRhythmCard: View {
             }
             ClaudeProgressBar(value: week.progress)
             HStack(spacing: 18) {
-                fact(label: "活跃天数", value: "\(week.activeDays) / 7 天")
+                fact(label: "专注天数", value: "\(week.activeDays) / \(week.weeklyFocusDaysTarget) 天")
                 fact(label: "完成度", value: "\(Int((week.progress * 100).rounded()))%")
                 fact(label: "还差", value: week.remainingSeconds > 0 ? DurationFormatter.humanReadable(week.remainingSeconds) : "已达成")
             }
+            Text(week.remainingFocusDays == 0
+                 ? "活跃天数 \(week.activeDays) / \(week.weeklyFocusDaysTarget) 天专注目标 · 已守住，允许无愧疚休息"
+                 : "活跃天数 \(week.activeDays) / \(week.weeklyFocusDaysTarget) 天专注目标 · 允许无愧疚休息")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(week.remainingFocusDays == 0 ? ClaudePalette.accentForeground : ClaudePalette.muted)
+                .fixedSize(horizontal: false, vertical: true)
             Text(comparison(week))
                 .font(ClaudeTypography.bodySM)
                 .foregroundStyle(ClaudePalette.body)

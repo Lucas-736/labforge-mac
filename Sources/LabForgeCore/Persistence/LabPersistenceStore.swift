@@ -66,20 +66,48 @@ public struct LabPersistenceStore: Sendable {
         do { return try Self.makeEncoder().encode(data) } catch { throw LabStoreError.corruptedData(error.localizedDescription) }
     }
 
+    /// Result of decoding an imported backup, including how many malformed planning entries were skipped.
+    public struct ImportedBackup: Sendable, Equatable {
+        public var data: LabStoreData
+        public var skippedEntries: Int
+
+        public init(data: LabStoreData, skippedEntries: Int) {
+            self.data = data
+            self.skippedEntries = skippedEntries
+        }
+    }
+
     /// Decodes and validates imported JSON:
     /// - `schemaVersion` must be `1...currentSchemaVersion`;
     /// - any session with `endTime < startTime` throws `invalidSessionRange`;
     /// - session IDs must be unique;
-    /// - multiple active sessions are repaired (newest kept, older ones closed).
+    /// - top-level collection types must match expected JSON arrays/objects;
+    /// - multiple active sessions are repaired (newest kept, older ones closed);
+    /// - duplicate task / spark note IDs are collapsed and daily 3-core-task caps are enforced.
     public func decodeImportedJSON(_ rawData: Data) throws -> LabStoreData {
-        let data = try validatedData(from: decode(rawData))
+        try decodeImportedJSONWithReport(rawData).data
+    }
+
+    /// Like `decodeImportedJSON`, also reporting how many malformed elements inside `tasks`,
+    /// `sparkNotes`, `dailyReflections`, or `manualEvents` were skipped.
+    public func decodeImportedJSONWithReport(_ rawData: Data) throws -> ImportedBackup {
+        let rawDecoded = try decode(rawData)
+        let data = try validatedData(from: rawDecoded)
+        let rawObject = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any]
         if data == LabStoreData() {
-            let object = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any]
-            guard LabStoreData.CodingKeys.allCases.contains(where: { object?[$0.rawValue] != nil }) else {
+            guard LabStoreData.CodingKeys.allCases.contains(where: { rawObject?[$0.rawValue] != nil }) else {
                 throw LabStoreError.corruptedData("找不到 LabForge 备份字段")
             }
         }
-        return data
+        let rawTaskCount = (rawObject?["tasks"] as? [Any])?.count ?? 0
+        let rawNoteCount = (rawObject?["sparkNotes"] as? [Any])?.count ?? 0
+        let rawReflectionCount = (rawObject?["dailyReflections"] as? [String: Any])?.count ?? 0
+        let rawEventCount = (rawObject?["manualEvents"] as? [Any])?.count ?? 0
+        let skipped = max(0, rawTaskCount - rawDecoded.tasks.count)
+            + max(0, rawNoteCount - rawDecoded.sparkNotes.count)
+            + max(0, rawReflectionCount - rawDecoded.dailyReflections.count)
+            + max(0, rawEventCount - rawDecoded.manualEvents.count)
+        return ImportedBackup(data: data, skippedEntries: skipped)
     }
 
     private func validatedData(from data: LabStoreData) throws -> LabStoreData {
@@ -91,12 +119,20 @@ public struct LabPersistenceStore: Sendable {
             }
             if let end = session.endTime, end < session.startTime { throw LabStoreError.invalidSessionRange }
         }
-        return Self.normalizeActiveSessions(data)
+        return Self.enforceDailyFocusCap(Self.deduplicatePlanning(Self.normalizeActiveSessions(data)))
     }
 
     /// Merges `imported` into `existing`: sessions deduplicated by `id` (newer `updatedAt` wins, ties keep
     /// existing), non-empty imported daily goals override, existing settings are kept, and at most one
     /// session remains active. Sessions are returned sorted by `startTime`.
+    ///
+    /// v1.2 collections: tasks merge by `id` (newer `updatedAt` wins, ties keep existing); reflections
+    /// merge by `dateKey` (newer `updatedAt` wins, ties keep existing); spark notes merge by `id`
+    /// (a resolved note beats an unresolved one, otherwise newer `createdAt` wins, ties keep existing).
+    /// Tasks are sorted by `createdAt`, spark notes by `createdAt`.
+    ///
+    /// v1.3 manual events merge by `id` (imported replaces existing), keeping only `.manual` entries,
+    /// sorted by `(startTime, endTime, id)`.
     public func merge(imported: LabStoreData, into existing: LabStoreData) -> LabStoreData {
         var byID: [UUID: LabSession] = [:]
         for s in existing.sessions { byID[s.id] = s }
@@ -109,9 +145,36 @@ public struct LabPersistenceStore: Sendable {
             goals[key] = goal
         }
         let sessions = byID.values.sorted { ($0.startTime, $0.id.uuidString) < ($1.startTime, $1.id.uuidString) }
+
+        var tasksByID: [UUID: TaskItem] = [:]
+        for t in existing.tasks where tasksByID[t.id].map({ $0.updatedAt < t.updatedAt }) ?? true { tasksByID[t.id] = t }
+        for t in imported.tasks {
+            if let current = tasksByID[t.id], current.updatedAt >= t.updatedAt { continue }
+            tasksByID[t.id] = t
+        }
+
+        var reflections = existing.dailyReflections
+        for (key, r) in imported.dailyReflections {
+            if let current = reflections[key], current.updatedAt >= r.updatedAt { continue }
+            var copy = r
+            copy.dateKey = key
+            reflections[key] = copy
+        }
+
+        var notesByID: [UUID: SparkNote] = [:]
+        for n in existing.sparkNotes where notesByID[n.id].map({ Self.sparkNote(n, beats: $0) }) ?? true { notesByID[n.id] = n }
+        for n in imported.sparkNotes {
+            if let current = notesByID[n.id], !Self.sparkNote(n, beats: current) { continue }
+            notesByID[n.id] = n
+        }
+
         let merged = LabStoreData(schemaVersion: LabStoreData.currentSchemaVersion, sessions: sessions,
-                                  dailyGoals: goals, settings: existing.settings)
-        return Self.normalizeActiveSessions(merged)
+                                  dailyGoals: goals, settings: existing.settings,
+                                  tasks: Self.sortedTasks(Array(tasksByID.values)),
+                                  dailyReflections: reflections,
+                                  sparkNotes: Self.sortedNotes(Array(notesByID.values)),
+                                  manualEvents: Self.mergedManualEvents(existing.manualEvents, imported.manualEvents))
+        return Self.enforceDailyFocusCap(Self.normalizeActiveSessions(merged))
     }
 
     /// Throws `invalidSessionRange` when `endTime` is set and not after `startTime`.
@@ -134,6 +197,95 @@ public struct LabPersistenceStore: Sendable {
             return closed
         }
         return out
+    }
+
+    /// Collapses duplicate task IDs (newest `updatedAt` kept) and spark note IDs (resolved, then newest
+    /// `createdAt` kept) and aligns each reflection's `dateKey` with its dictionary key. Original order
+    /// is preserved (first occurrence position) when there are no duplicates.
+    ///
+    /// Manual events are deduplicated by `id` (last occurrence wins), restricted to `.manual`
+    /// entries, and sorted by `(startTime, endTime, id)`.
+    public static func deduplicatePlanning(_ data: LabStoreData) -> LabStoreData {
+        var out = data
+        var taskIndex: [UUID: Int] = [:]
+        var tasks: [TaskItem] = []
+        for t in data.tasks {
+            if let i = taskIndex[t.id] {
+                if tasks[i].updatedAt < t.updatedAt { tasks[i] = t }
+            } else {
+                taskIndex[t.id] = tasks.count
+                tasks.append(t)
+            }
+        }
+        out.tasks = tasks
+
+        var noteIndex: [UUID: Int] = [:]
+        var notes: [SparkNote] = []
+        for n in data.sparkNotes {
+            if let i = noteIndex[n.id] {
+                if sparkNote(n, beats: notes[i]) { notes[i] = n }
+            } else {
+                noteIndex[n.id] = notes.count
+                notes.append(n)
+            }
+        }
+        out.sparkNotes = notes
+
+        for (key, r) in data.dailyReflections where r.dateKey != key {
+            var copy = r
+            copy.dateKey = key
+            out.dailyReflections[key] = copy
+        }
+        out.manualEvents = mergedManualEvents(data.manualEvents, [])
+        return out
+    }
+
+    /// Union by `id` (later entries replace earlier ones), `.manual` only, sorted by `(startTime, endTime, id)`.
+    static func mergedManualEvents(_ existing: [HardEvent], _ imported: [HardEvent]) -> [HardEvent] {
+        var byID: [String: HardEvent] = [:]
+        for e in existing + imported where e.source == .manual { byID[e.id] = e }
+        return byID.values.sorted { ($0.startTime, $0.endTime, $0.id) < ($1.startTime, $1.endTime, $1.id) }
+    }
+
+    /// Ensures no calendar day has more than `TaskPlanningEngine.maxDailyFocusTasks` (3) core tasks.
+    /// Excess tasks keep their `plannedDateKey` and `timeBox` intact; only `isDailyFocus` is cleared.
+    public static func enforceDailyFocusCap(_ data: LabStoreData) -> LabStoreData {
+        var datesWithCore = Set<String>()
+        for t in data.tasks where t.isDailyFocus {
+            if let key = t.plannedDateKey { datesWithCore.insert(key) }
+        }
+        guard !datesWithCore.isEmpty else { return data }
+
+        var demotedIDs = Set<UUID>()
+        for key in datesWithCore {
+            let ordered = TaskPlanningEngine.dailyFocusTasks(in: data.tasks, forDateKey: key)
+            if ordered.count > TaskPlanningEngine.maxDailyFocusTasks {
+                for excess in ordered.dropFirst(TaskPlanningEngine.maxDailyFocusTasks) {
+                    demotedIDs.insert(excess.id)
+                }
+            }
+        }
+        guard !demotedIDs.isEmpty else { return data }
+        var out = data
+        for i in out.tasks.indices where demotedIDs.contains(out.tasks[i].id) {
+            out.tasks[i].isDailyFocus = false
+        }
+        return out
+    }
+
+    /// `true` when `candidate` should replace `current` (same id): resolved beats unresolved,
+    /// otherwise strictly newer `createdAt` wins.
+    static func sparkNote(_ candidate: SparkNote, beats current: SparkNote) -> Bool {
+        if candidate.isResolved != current.isResolved { return candidate.isResolved }
+        return candidate.createdAt > current.createdAt
+    }
+
+    static func sortedTasks(_ tasks: [TaskItem]) -> [TaskItem] {
+        tasks.sorted { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }
+    }
+
+    static func sortedNotes(_ notes: [SparkNote]) -> [SparkNote] {
+        notes.sorted { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }
     }
 
     private func decode(_ raw: Data) throws -> LabStoreData {

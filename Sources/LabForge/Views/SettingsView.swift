@@ -1,3 +1,4 @@
+import AppKit
 import LabForgeCore
 import SwiftUI
 
@@ -16,6 +17,8 @@ struct SettingsView: View {
                     ReminderSection()
                 }
                 MenuBarShortcutSoundSection()
+                FocusGuardAndCaptureSection()
+                CalendarWallShutdownSection()
                 LaunchAtLoginSection()
                 DataSection()
                 AboutSection()
@@ -172,12 +175,40 @@ private struct DailyTargetSection: View {
     var body: some View {
         @Bindable var vm = viewModel
         VStack(alignment: .leading, spacing: 16) {
-            ClaudeCardHeader(title: "目标时长", subtitle: "进度条、洞察与战报按此计算")
-            target(label: "每日目标时长", value: viewModel.dailyTargetHours, unit: "小时 / 天",
+            ClaudeCardHeader(title: "目标时长", subtitle: "推荐「巅峰 4 小时」：一天真正专注 4 小时，就已经很好。")
+            target(label: "每日目标时长（推荐 4h）", value: viewModel.dailyTargetHours, unit: "小时 / 天",
                    binding: $vm.dailyTargetHours, range: LabSettings.dailyTargetRange, step: 0.5)
             ClaudeDivider(color: ClaudePalette.hairline)
             target(label: "每周目标时长", value: viewModel.weeklyTargetHours, unit: "小时 / 周",
                    binding: $vm.weeklyTargetHours, range: LabSettings.weeklyTargetRange, step: 1.0)
+            ClaudeDivider(color: ClaudePalette.hairline)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("每周专注天数")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.muted)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("\(viewModel.weeklyFocusDaysTarget)")
+                        .font(.system(size: 34, weight: .light).monospacedDigit())
+                        .foregroundStyle(ClaudePalette.ink)
+                    Text("天 / 周 · 其余日子允许无愧疚休息")
+                        .font(ClaudeTypography.bodySM)
+                        .foregroundStyle(ClaudePalette.muted)
+                    Spacer()
+                    Stepper("", value: $vm.weeklyFocusDaysTarget, in: LabSettings.weeklyFocusDaysRange)
+                        .labelsHidden()
+                }
+            }
+            ClaudeDivider(color: ClaudePalette.hairline)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("默认专注起步时长")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.muted)
+                FocusModeStrip(selection: $vm.defaultFocusModeSetting)
+                Text("不想开始的时候，只做 15 分钟就好——开始本身就是胜利。")
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .claudeCard(.card)
     }
@@ -217,6 +248,7 @@ private struct DailyTargetSection: View {
 private struct MenuBarShortcutSoundSection: View {
     @Environment(LabForgeViewModel.self) private var viewModel
 
+    private static let maxSessionOptions: [(hours: Int, title: String)] = [(0, "关闭"), (4, "4 小时"), (6, "6 小时"), (8, "8 小时"), (12, "12 小时")]
     private static let sleepThresholds: [(minutes: Int, title: String)] = [(0, "关闭"), (15, "15 分钟"), (30, "30 分钟"), (60, "60 分钟")]
 
     var body: some View {
@@ -280,12 +312,34 @@ private struct MenuBarShortcutSoundSection: View {
             }
             ClaudeDivider(color: ClaudePalette.hairlineSoft)
 
-            row(icon: "moon.zzz", title: "休眠恢复提示",
-                detail: "计时中电脑休眠超过设定时长，唤醒后询问是否保留这段时间") {
+            row(icon: "moon.zzz", title: "离开 / 休眠防忘关检测",
+                detail: "计时中电脑休眠、熄屏或无键鼠操作超过设定时长后询问是否保留（无需系统权限）；设为「关闭」仅停用普通离开提示，若下方自动收工仍开启，倒计时 15 分钟无人操作及跨午夜 / 超长无操作（30 分钟空闲）仍会自动兜底") {
                 Picker("", selection: $vm.sleepPromptThresholdMinutes) {
                     ForEach(Self.sleepThresholds, id: \.minutes) { Text($0.title).tag($0.minutes) }
                     if !Self.sleepThresholds.contains(where: { $0.minutes == viewModel.sleepPromptThresholdMinutes }) {
                         Text("\(viewModel.sleepPromptThresholdMinutes) 分钟").tag(viewModel.sleepPromptThresholdMinutes)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 120)
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            row(icon: "stop.circle", title: "忘关自动收工保护",
+                detail: "倒计时到点 15 分钟无人操作、或离开电脑后跨午夜 / 超长未关时，自动按最后活跃时刻收工；可随时微调") {
+                Toggle("", isOn: $vm.autoStopUnattendedEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            row(icon: "hourglass", title: "单段最长防忘关上限",
+                detail: "单段连续计时超过上限时：人不在就自动收工，人还在就轻轻问一句") {
+                Picker("", selection: $vm.maxSessionHours) {
+                    ForEach(Self.maxSessionOptions, id: \.hours) { Text($0.title).tag($0.hours) }
+                    if !Self.maxSessionOptions.contains(where: { $0.hours == viewModel.maxSessionHours }) {
+                        Text("\(viewModel.maxSessionHours) 小时").tag(viewModel.maxSessionHours)
                     }
                 }
                 .labelsHidden()
@@ -404,7 +458,7 @@ private struct DataSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ClaudeCardHeader(title: "数据备份与恢复", subtitle: "所有记录只保存在本机，JSON 格式，原子写入；CSV 便于在 Excel / Numbers 中分析。")
+            ClaudeCardHeader(title: "数据备份与恢复", subtitle: "所有记录只保存在本机，JSON 格式（含已配置的 ICS 订阅链接），原子写入；CSV 便于在 Excel / Numbers 中分析。")
             HStack(spacing: 10) {
                 Image(systemName: "doc.text")
                     .foregroundStyle(ClaudePalette.primary)
@@ -506,5 +560,836 @@ private struct StatusBanner: View {
         case .warn: return ClaudePalette.warning
         case .neutral: return ClaudePalette.muted
         }
+    }
+}
+
+// MARK: - Quick capture, focus guard & gentle prompts
+
+private struct FocusGuardAndCaptureSection: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        @Bindable var vm = viewModel
+        VStack(alignment: .leading, spacing: 18) {
+            ClaudeCardHeader(title: "闪念速记与专注守卫", subtitle: "温和地保护专注，从不强制关闭任何应用。")
+
+            SettingsRow(icon: "square.and.pencil", title: "全局闪念速记 \(GlobalHotKeyService.quickCaptureShortcutLabel)",
+                        detail: viewModel.quickCaptureShortcutStatusText,
+                        detailColor: viewModel.quickCaptureShortcutEnabled && !viewModel.isQuickCaptureShortcutRegistered
+                            ? ClaudePalette.error : ClaudePalette.muted) {
+                Toggle("", isOn: $vm.quickCaptureShortcutEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            SettingsRow(icon: "shield.lefthalf.filled", title: "专注守卫（分心 App 温和提醒）",
+                        detail: guardDetail) {
+                Toggle("", isOn: $vm.focusGuardEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            if viewModel.focusGuardEnabled {
+                DistractionAppPicker()
+                    .padding(.leading, 44)
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            SettingsRow(icon: "moon.circle", title: "专注时自动开启 macOS 专注模式",
+                        detail: "开始专注自动开启系统「勿扰模式」屏蔽通知，收工自动恢复；基于 Apple 官方「快捷指令」，无需辅助功能权限") {
+                Toggle("", isOn: $vm.autoSystemFocusEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+                    .disabled(!viewModel.isSystemFocusAvailable)
+            }
+            if viewModel.autoSystemFocusEnabled {
+                SystemFocusSetupPanel()
+                    .padding(.leading, 44)
+            } else if let pendingOff = viewModel.pendingSystemFocusCleanupOffShortcut {
+                PendingFocusCleanupBanner(shortcutName: pendingOff)
+                    .padding(.leading, 44)
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            SettingsRow(icon: "sunrise", title: "温和开机首单提示",
+                        detail: "每天第一次打开时，邀请你先专注 15 分钟（并带上昨晚写下的第一步）") {
+                Toggle("", isOn: $vm.gentleWakePromptEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            GapMicroActionsEditor()
+        }
+        .claudeCard(.canvas)
+    }
+
+    private var guardDetail: String {
+        let count = viewModel.distractionAppBundleIDs.count
+        if !viewModel.focusGuardEnabled { return "倒计时专注中切到分心应用时，右上角轻声提醒一次；无需任何系统权限" }
+        return count == 0 ? "请在下方勾选需要提醒的应用" : "已选 \(count) 个应用 · 仅在倒计时专注时生效，同一应用 60 秒内只提醒一次"
+    }
+}
+
+/// Status + the two ON / OFF shortcuts LabForge runs through `/usr/bin/shortcuts`.
+private struct SystemFocusSetupPanel: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            StatusBanner(text: statusText, tone: tone)
+            if let pendingOff = viewModel.pendingSystemFocusCleanupOffShortcut {
+                PendingFocusCleanupBanner(shortcutName: pendingOff)
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                ShortcutRow(kind: .turnOn, title: "开始专注时（开启勿扰）")
+                ClaudeDivider(color: ClaudePalette.hairlineSoft)
+                ShortcutRow(kind: .turnOff, title: "结束专注时（关闭勿扰）")
+            }
+            .padding(.horizontal, 14)
+            .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+            .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+                .strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+
+            HStack(spacing: 14) {
+                Button {
+                    viewModel.refreshInstalledShortcuts()
+                } label: {
+                    Label(viewModel.isRefreshingShortcuts ? "刷新中…" : "刷新列表", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+                .disabled(viewModel.isRefreshingShortcuts)
+                Button {
+                    viewModel.openShortcutsApp()
+                } label: {
+                    Label("打开快捷指令 App", systemImage: "square.stack.3d.up")
+                }
+                .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+                Spacer(minLength: 0)
+            }
+            Text("想改用其他专注模式（如「工作」），在「快捷指令」App 里编辑对应指令即可。")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.mutedSoft)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear { viewModel.refreshInstalledShortcuts() }
+    }
+
+    private var missingCount: Int {
+        [viewModel.isFocusOnShortcutInstalled, viewModel.isFocusOffShortcutInstalled].filter { !$0 }.count
+    }
+
+    private var statusText: String {
+        if !viewModel.isSystemFocusAvailable { return SystemFocusService.SystemFocusError.cliUnavailable.localizedDescription }
+        if let error = viewModel.systemFocusLastError { return error }
+        if !viewModel.hasLoadedShortcuts { return "正在读取「快捷指令」列表…" }
+        if missingCount == 0 {
+            return viewModel.showsSystemFocusPill ? "已就绪 · 当前专注中，系统勿扰已由 LabForge 开启" : "已就绪 · 下次开始专注将自动开启勿扰，收工自动关闭"
+        }
+        return "还差 \(missingCount) 个快捷指令：点「一键添加」，在「快捷指令」里确认添加后切回即可"
+    }
+
+    private var tone: StatusBanner.Tone {
+        if !viewModel.isSystemFocusAvailable || viewModel.systemFocusLastError != nil
+            || viewModel.pendingSystemFocusCleanupOffShortcut != nil { return .warn }
+        if !viewModel.hasLoadedShortcuts { return .neutral }
+        return missingCount == 0 ? .ok : .warn
+    }
+}
+
+private struct PendingFocusCleanupBanner: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    let shortcutName: String
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(ClaudePalette.warning)
+            Text("上次收工未能自动运行「\(shortcutName)」关闭勿扰，系统勿扰可能仍处于开启状态。")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.body)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            Button("重试关闭勿扰", action: viewModel.retryPendingSystemFocusCleanup)
+                .buttonStyle(ClaudeSecondaryButtonStyle(height: 26, compact: true))
+                .fixedSize()
+            Button("我已手动关闭", action: viewModel.dismissPendingSystemFocusCleanup)
+                .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.mutedSoft))
+                .fixedSize()
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceCard))
+        .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+            .strokeBorder(ClaudePalette.warning.opacity(0.4), lineWidth: 1))
+    }
+}
+
+private struct ShortcutRow: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    let kind: SystemFocusService.ShortcutKind
+    let title: String
+
+    var body: some View {
+        let installed = viewModel.isShortcutInstalled(kind)
+        HStack(spacing: 10) {
+            Circle()
+                .fill(installed ? ClaudePalette.success : ClaudePalette.accentAmber)
+                .frame(width: 7, height: 7)
+            Text(title)
+                .font(ClaudeTypography.bodySM)
+                .foregroundStyle(ClaudePalette.ink)
+                .lineLimit(1)
+                .fixedSize()
+            Spacer(minLength: 8)
+            Picker("", selection: selection) {
+                ForEach(viewModel.shortcutPickerOptions(for: kind), id: \.self) { name in
+                    Text(name).tag(name)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(maxWidth: 220)
+            if installed {
+                Button(viewModel.isTestingFocusShortcut == kind ? "运行中…" : "测试") {
+                    viewModel.testSystemFocusShortcut(kind)
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
+                .disabled(viewModel.isTestingFocusShortcut != nil)
+                .fixedSize()
+            } else {
+                Button(viewModel.isInstallingFocusShortcut == kind ? "生成中…" : "一键添加") {
+                    viewModel.installSystemFocusShortcut(kind)
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
+                .disabled(viewModel.isInstallingFocusShortcut != nil || !viewModel.isSystemFocusAvailable)
+                .fixedSize()
+            }
+        }
+        .padding(.vertical, 9)
+    }
+
+    private var selection: Binding<String> {
+        Binding(get: { viewModel.shortcutName(for: kind) },
+                set: { name in
+                    if kind == .turnOn { viewModel.focusOnShortcutName = name } else { viewModel.focusOffShortcutName = name }
+                })
+    }
+}
+
+// MARK: - Calendar anchors, single-task wall & shutdown ritual
+
+private struct CalendarWallShutdownSection: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        @Bindable var vm = viewModel
+        VStack(alignment: .leading, spacing: 18) {
+            ClaudeCardHeader(title: "日历锚点、单任务隔离与强制关机",
+                             subtitle: "日历只放不可挪动的时间锚点；专注时只看一件事；到点就下班。")
+
+            SettingsRow(icon: "calendar", title: "同步 Apple 日历（双向读写）",
+                        detail: "读取今日固定日程来计算空档与「刚好推 N 分钟」，也可在 LabForge 里直接增删改硬日程并立即同步；只碰硬日程、不碰待办，数据只在本机读写、绝不上传") {
+                Toggle("", isOn: Binding(get: { viewModel.calendarIntegrationEnabled },
+                                         set: { viewModel.setCalendarIntegrationEnabled($0) }))
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            HStack(alignment: .center, spacing: 10) {
+                StatusBanner(text: viewModel.calendarStatusText, tone: calendarTone)
+                if viewModel.calendarAccessStatus == .denied || viewModel.calendarAccessStatus == .writeOnly {
+                    Button("打开系统日历设置", action: viewModel.openCalendarPrivacySettings)
+                        .buttonStyle(ClaudeSecondaryButtonStyle(height: 30, compact: true))
+                        .fixedSize()
+                }
+            }
+            .padding(.leading, 44)
+            if viewModel.calendarIntegrationEnabled && viewModel.calendarAccessStatus == .authorized {
+                DefaultWriteCalendarPicker()
+                    .padding(.leading, 44)
+                CalendarSelectorList()
+                    .padding(.leading, 44)
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            ICSSubscriptionsBlock()
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            SettingsRow(icon: "square.dashed", title: "单任务「四堵墙」隔离模式",
+                        detail: "专注进行中只显示当前这一件事，杂念按 \(GlobalHotKeyService.quickCaptureShortcutLabel) 先存起来，可随时暂时展开") {
+                Toggle("", isOn: $vm.singleTaskWallModeEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
+            SettingsRow(icon: "moon.stars", title: "强制关机时间（收工仪式）",
+                        detail: viewModel.shutdownEnabled
+                            ? "每晚 \(viewModel.shutdownTimeLabel) 温和提醒：顺延未完正事、写下明早第一步，然后安心下班"
+                            : "到点后邀请你用 20 秒完成收工仪式，天大的事明天再说") {
+                Toggle("", isOn: $vm.shutdownEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+            }
+            HStack(spacing: 12) {
+                Text("关机时间")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.muted)
+                DatePicker("", selection: $vm.shutdownTime, displayedComponents: .hourAndMinute)
+                    .labelsHidden()
+                    .datePickerStyle(.field)
+                    .frame(width: 90)
+                    .disabled(!viewModel.shutdownEnabled)
+                Spacer()
+                Button("立刻体验收工仪式", action: viewModel.openShutdownRitual)
+                    .buttonStyle(ClaudeSecondaryButtonStyle(height: 30, compact: true))
+            }
+            .padding(.leading, 44)
+        }
+        .claudeCard(.canvas)
+    }
+
+    private var calendarTone: StatusBanner.Tone {
+        switch viewModel.calendarAccessStatus {
+        case .authorized where viewModel.calendarIntegrationEnabled: return .ok
+        case .unavailable, .denied, .restricted, .writeOnly, .error: return .warn
+        default: return .neutral
+        }
+    }
+}
+
+// MARK: - ICS / URL calendar subscriptions
+
+/// Read-only ICS / webcal timetable subscriptions: list, enable, sync, remove and add.
+private struct ICSSubscriptionsBlock: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsRow(icon: "link.circle", title: "ICS / 课表订阅（只读自动同步）",
+                        detail: "粘贴在线 .ics / webcal:// 课表链接（如 GitHub Pages、教务或 WakeUp 导出），不依赖 Apple 日历，自动同步为硬日程并本地缓存") {
+                if !viewModel.enabledICSSubscriptions.isEmpty {
+                    Button(viewModel.isAnyICSSubscriptionSyncing ? "同步中…" : "全部同步") {
+                        viewModel.syncAllICSSubscriptions(userInitiated: true)
+                    }
+                    .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
+                    .disabled(viewModel.isAnyICSSubscriptionSyncing)
+                    .fixedSize()
+                }
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                let subscriptions = viewModel.icsSubscriptions
+                if !subscriptions.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(subscriptions.enumerated()), id: \.element.id) { index, sub in
+                            if index > 0 { ClaudeDivider(color: ClaudePalette.hairlineSoft) }
+                            ICSSubscriptionRow(subscription: sub)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+                    .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+                        .strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+                }
+                if subscriptions.count < CalendarSubscription.maxSubscriptions {
+                    ICSSubscriptionAddBox()
+                }
+                Text("订阅为只读：日程请在原课表 / 日历中修改；同步失败时保留上次缓存，离线也能看到课表。")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, 44)
+        }
+    }
+}
+
+private struct ICSSubscriptionRow: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    let subscription: CalendarSubscription
+    @State private var isRenaming = false
+    @State private var renameText = ""
+
+    var body: some View {
+        let state = viewModel.icsSyncState(for: subscription.id)
+        HStack(spacing: 10) {
+            Circle()
+                .fill(dotColor(state))
+                .frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(viewModel.icsDisplayName(for: subscription))
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(subscription.isEnabled ? ClaudePalette.ink : ClaudePalette.muted)
+                    .lineLimit(1)
+                Text(statusLine(state))
+                    .font(ClaudeTypography.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(isFailed(state) && subscription.isEnabled ? ClaudePalette.error : ClaudePalette.mutedSoft)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            Toggle("", isOn: Binding(get: { subscription.isEnabled },
+                                     set: { viewModel.setICSSubscriptionEnabled(id: subscription.id, enabled: $0) }))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(ClaudePalette.primary)
+                .labelsHidden()
+                .accessibilityLabel("启用订阅 \(viewModel.icsDisplayName(for: subscription))")
+            iconButton("arrow.clockwise", help: "立即同步这个订阅", label: "同步 \(viewModel.icsDisplayName(for: subscription))") {
+                viewModel.syncICSSubscription(id: subscription.id, userInitiated: true)
+            }
+            .disabled(!subscription.isEnabled || state == .syncing)
+            iconButton("xmark", help: "移除这个订阅（不影响原日历）", label: "移除 \(viewModel.icsDisplayName(for: subscription))") {
+                viewModel.removeICSSubscription(id: subscription.id)
+            }
+        }
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button("重命名…") {
+                renameText = subscription.name.isEmpty ? viewModel.icsDisplayName(for: subscription) : subscription.name
+                isRenaming = true
+            }
+            Button("复制订阅链接") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(subscription.urlString, forType: .string)
+            }
+        }
+        .alert("重命名订阅", isPresented: $isRenaming) {
+            TextField("名称（留空自动读取日历名）", text: $renameText)
+            Button("保存") { viewModel.renameICSSubscription(id: subscription.id, name: renameText) }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func isFailed(_ state: LabForgeViewModel.ICSSyncState) -> Bool {
+        if case .failed = state { return true }
+        return false
+    }
+
+    private func dotColor(_ state: LabForgeViewModel.ICSSyncState) -> Color {
+        guard subscription.isEnabled else { return ClaudePalette.mutedSoft }
+        switch state {
+        case .synced: return ClaudePalette.success
+        case .syncing: return ClaudePalette.accentAmber
+        case .failed: return ClaudePalette.error
+        case .idle: return ClaudePalette.mutedSoft
+        }
+    }
+
+    private func statusLine(_ state: LabForgeViewModel.ICSSyncState) -> String {
+        let host = URLComponents(string: subscription.urlString)?.host ?? subscription.urlString
+        guard subscription.isEnabled else { return "\(host) · 已暂停" }
+        switch state {
+        case .idle: return "\(host) · 尚未同步"
+        case .syncing: return "\(host) · 同步中…"
+        case .synced(let date, let count, let cached):
+            return cached
+                ? "\(host) · \(relative(date)) · \(count) 场"
+                : "\(host) · \(relative(date)) · \(count) 场 · 离线缓存写入失败"
+        case .failed(let message): return message
+        }
+    }
+
+    private func relative(_ date: Date) -> String {
+        let now = viewModel.now
+        let age = now.timeIntervalSince(date)
+        if age < 60 { return "刚刚同步" }
+        if age < 3600 { return "\(Int(age / 60)) 分钟前同步" }
+        let time = LabForgeViewModel.timeString(date)
+        if viewModel.calendar.isDate(date, inSameDayAs: now) { return "今天 \(time) 同步" }
+        return "\(LabForgeViewModel.shortDate(date)) \(time) 同步"
+    }
+
+    private func iconButton(_ systemImage: String, help: String, label: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(ClaudePalette.muted)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(label)
+    }
+}
+
+private struct ICSSubscriptionAddBox: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    @State private var urlText = ""
+    @State private var nameText = ""
+    @State private var errorText: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("添加订阅")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.muted)
+            TextField("https://…/calendar.ics 或 webcal://…", text: $urlText)
+                .claudeTextField(height: 36)
+                .onSubmit(add)
+            HStack(spacing: 8) {
+                TextField("名称（可选，留空自动读取日历名）", text: $nameText)
+                    .claudeTextField(height: 36)
+                    .onSubmit(add)
+                Button("添加并同步", action: add)
+                    .buttonStyle(ClaudeSecondaryButtonStyle(height: 36, compact: true))
+                    .disabled(urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .fixedSize()
+            }
+            if let errorText {
+                Text(errorText)
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.error)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+        .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+            .strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+        .onChange(of: urlText) { _, _ in errorText = nil }
+    }
+
+    private func add() {
+        if let error = viewModel.addICSSubscription(url: urlText, name: nameText) {
+            errorText = error
+        } else {
+            urlText = ""
+            nameText = ""
+            errorText = nil
+        }
+    }
+}
+
+/// Which writable Apple calendar new hard events go to ("" = follow the system default).
+private struct DefaultWriteCalendarPicker: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        @Bindable var vm = viewModel
+        let writable = viewModel.writableSystemCalendars
+        HStack(spacing: 12) {
+            Text("默认写入日历")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.muted)
+            if writable.isEmpty {
+                Text("暂无可写入的日历（当前日历均为只读或订阅），新建硬日程将仅保存在 LabForge。")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Picker("", selection: $vm.defaultWriteCalendarID) {
+                    Text("自动（优先读取范围内的默认/可写日历）").tag("")
+                    // Keep a stale saved ID selectable so the picker never shows an invalid selection.
+                    if !viewModel.defaultWriteCalendarID.isEmpty,
+                       !writable.contains(where: { $0.id == viewModel.defaultWriteCalendarID }) {
+                        Text("已不可用的日历（将自动选择）").tag(viewModel.defaultWriteCalendarID)
+                    }
+                    ForEach(writable) { info in
+                        Text(info.sourceTitle.isEmpty ? info.title : "\(info.title)（\(info.sourceTitle)）")
+                            .tag(info.id)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 320, alignment: .leading)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+}
+
+private struct CalendarSelectorList: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        let calendars = viewModel.systemCalendars
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(viewModel.data.settings.selectedCalendarIDs.isEmpty
+                     ? "默认全部个人日历（不含订阅与生日）· 勾选后只同步所选日历"
+                     : "已选 \(viewModel.data.settings.selectedCalendarIDs.count) 个日历")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.muted)
+                Spacer()
+                Button {
+                    viewModel.refreshCalendarSync()
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+            }
+            if calendars.isEmpty {
+                Text("没有找到可读取的日历。")
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(calendars.enumerated()), id: \.element.id) { index, info in
+                            if index > 0 { ClaudeDivider(color: ClaudePalette.hairlineSoft) }
+                            row(info)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                }
+                .frame(maxHeight: 180)
+                .fixedSize(horizontal: false, vertical: calendars.count <= 5)
+                .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+                .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+                    .strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+            }
+        }
+    }
+
+    private func row(_ info: CalendarSyncService.SystemCalendarInfo) -> some View {
+        HStack(spacing: 10) {
+            Toggle("", isOn: Binding(get: { viewModel.isCalendarSelected(id: info.id) },
+                                     set: { _ in viewModel.toggleSelectedCalendar(id: info.id) }))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+            Text(info.title)
+                .font(ClaudeTypography.bodySM)
+                .foregroundStyle(ClaudePalette.ink)
+                .lineLimit(1)
+            if !info.sourceTitle.isEmpty {
+                Text(info.sourceTitle)
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if info.isSubscribed {
+                Text("订阅")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+            } else if !info.allowsContentModifications {
+                Text("只读")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .help("此日历不允许修改，LabForge 只会读取其中的日程")
+            }
+        }
+        .padding(.vertical, 7)
+    }
+}
+
+private struct SettingsRow<Control: View>: View {
+    let icon: String
+    let title: String
+    let detail: String
+    var detailColor: Color = ClaudePalette.muted
+    @ViewBuilder var control: () -> Control
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 14) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(ClaudePalette.primary)
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(ClaudePalette.surfaceSoft))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(ClaudeTypography.titleSM)
+                    .foregroundStyle(ClaudePalette.ink)
+                Text(detail)
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(detailColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            control()
+        }
+    }
+}
+
+/// Searchable, scrollable list of candidate apps with icons and a running badge.
+private struct DistractionAppPicker: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    @State private var apps: [FocusGuardService.InstalledAppInfo] = []
+    @State private var icons: [String: NSImage] = [:]
+    @State private var query = ""
+    @State private var loaded = false
+
+    private var filtered: [FocusGuardService.InstalledAppInfo] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let list = q.isEmpty ? apps : apps.filter {
+            $0.name.localizedCaseInsensitiveContains(q) || $0.bundleIdentifier.localizedCaseInsensitiveContains(q)
+        }
+        // Selected first, keeping discovery order otherwise.
+        return list.filter { viewModel.isDistractionApp($0.bundleIdentifier) }
+            + list.filter { !viewModel.isDistractionApp($0.bundleIdentifier) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                TextField("搜索应用…", text: $query)
+                    .claudeTextField(height: 32)
+                Button {
+                    refresh()
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
+            }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(filtered) { app in
+                        row(app)
+                        ClaudeDivider(color: ClaudePalette.hairlineSoft)
+                    }
+                    if loaded && filtered.isEmpty {
+                        Text("没有匹配的应用。")
+                            .font(ClaudeTypography.bodySM)
+                            .foregroundStyle(ClaudePalette.mutedSoft)
+                            .padding(12)
+                    }
+                }
+            }
+            .frame(height: 220)
+            .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+            .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous))
+        }
+        .onAppear { if !loaded { refresh() } }
+    }
+
+    private func row(_ app: FocusGuardService.InstalledAppInfo) -> some View {
+        let selected = viewModel.isDistractionApp(app.bundleIdentifier)
+        return Button {
+            viewModel.toggleDistractionApp(app.bundleIdentifier)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: selected ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(selected ? ClaudePalette.primary : ClaudePalette.mutedSoft)
+                Group {
+                    if let icon = icons[app.bundleIdentifier] {
+                        Image(nsImage: icon).resizable()
+                    } else {
+                        Image(systemName: "app").foregroundStyle(ClaudePalette.mutedSoft)
+                    }
+                }
+                .frame(width: 20, height: 20)
+                .onAppear {
+                    if icons[app.bundleIdentifier] == nil, app.appPath != nil {
+                        icons[app.bundleIdentifier] = app.loadIcon()
+                    }
+                }
+                Text(app.name)
+                    .font(ClaudeTypography.bodySM)
+                    .foregroundStyle(ClaudePalette.ink)
+                    .lineLimit(1)
+                Text(app.bundleIdentifier)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 6)
+                if app.isRunning {
+                    Text("运行中")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(ClaudePalette.accentForeground)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(ClaudePalette.primary.opacity(0.1)))
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+    }
+
+    private func refresh() {
+        Task { @MainActor in
+            let discovered = await FocusGuardService.discoverCandidateAppsAsync()
+            // Keep already-selected apps visible even if they are no longer installed.
+            let known = Set(discovered.map(\.bundleIdentifier))
+            let missing = viewModel.distractionAppBundleIDs.filter { !known.contains($0) }.map {
+                FocusGuardService.InstalledAppInfo(bundleIdentifier: $0, name: $0, appPath: nil, isRunning: false)
+            }
+            apps = discovered + missing
+            loaded = true
+        }
+    }
+}
+
+/// Up to 5 short "15m 空档微行动" suggestions.
+private struct GapMicroActionsEditor: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        let actions = viewModel.gapMicroActions
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("15m 空档微行动")
+                        .font(ClaudeTypography.titleSM)
+                        .foregroundStyle(ClaudePalette.ink)
+                    Text("实验间隙的碎片时间，点一下就开始 15 分钟专注（最多 5 条）")
+                        .font(ClaudeTypography.bodySM)
+                        .foregroundStyle(ClaudePalette.muted)
+                }
+                Spacer()
+                Button("恢复默认") { viewModel.gapMicroActions = LabSettings.defaultGapMicroActions }
+                    .buttonStyle(ClaudeTextButtonStyle())
+            }
+            ForEach(actions.indices, id: \.self) { index in
+                HStack(spacing: 8) {
+                    Text("\(index + 1)")
+                        .font(ClaudeTypography.number(11, weight: .medium))
+                        .foregroundStyle(ClaudePalette.mutedSoft)
+                        .frame(width: 14)
+                    TextField("例如：精读 1 篇论文摘要", text: binding(index))
+                        .claudeTextField(height: 32)
+                    Button {
+                        var list = viewModel.gapMicroActions
+                        guard list.indices.contains(index) else { return }
+                        list.remove(at: index)
+                        viewModel.gapMicroActions = list
+                    } label: {
+                        Image(systemName: "minus")
+                    }
+                    .buttonStyle(ClaudeIconButtonStyle(size: 26))
+                }
+            }
+            if actions.count < LabForgeViewModel.maxGapMicroActions {
+                Button {
+                    viewModel.gapMicroActions = actions + [""]
+                } label: {
+                    Label("添加一条", systemImage: "plus")
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
+            }
+        }
+    }
+
+    private func binding(_ index: Int) -> Binding<String> {
+        Binding(
+            get: { viewModel.gapMicroActions.indices.contains(index) ? viewModel.gapMicroActions[index] : "" },
+            set: { newValue in
+                var list = viewModel.gapMicroActions
+                guard list.indices.contains(index) else { return }
+                list[index] = String(newValue.prefix(40))
+                viewModel.gapMicroActions = list
+            })
     }
 }

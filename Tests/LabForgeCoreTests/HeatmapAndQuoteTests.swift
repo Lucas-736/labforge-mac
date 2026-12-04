@@ -6,7 +6,8 @@ import Testing
     let now = d(2026, 1, 10, 15)
 
     @Test(arguments: [
-        (0.0, 0), (-5, 0), (1, 1), (7199, 1), (7200, 2), (14399, 2), (14400, 3), (25199, 3), (25200, 4), (90000, 4),
+        // Relative to the default 4h target: 25% = 3600, 60% = 8640, 100% = 14400.
+        (0.0, 0), (-5, 0), (.nan, 0), (1, 1), (900, 1), (3599, 1), (3600, 2), (8639, 2), (8640, 3), (14399, 3), (14400, 4), (90000, 4),
     ])
     func intensity(seconds: Double, level: Int) {
         #expect(HeatmapBuilder.intensityLevel(forSeconds: seconds) == level)

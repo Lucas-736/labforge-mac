@@ -60,6 +60,21 @@ public enum BadgeEngine: Sendable {
                 let n = noteDays.count
                 let date = n >= 10 ? noteDays.values.sorted()[9] : nil
                 return badge(id, unlocked: n >= 10, progress: Double(n) / 10, text: "\(min(n, 10))/10 天", date: date)
+
+            case .firstFifteen:
+                let target: TimeInterval = 15 * 60
+                let hit = sorted.first { $0.duration(asOf: now) >= target }
+                let best = sessions.map { $0.duration(asOf: now) }.max() ?? 0
+                return badge(id, unlocked: hit != nil, progress: best / target,
+                             text: "\(Int(min(best, target) / 60))/15 分钟", date: hit.map { $0.startTime.addingTimeInterval(target) })
+
+            case .peakFourHours:
+                let target: TimeInterval = 4 * 3600
+                let best = byDay.values.max() ?? 0
+                let firstKey = byDay.filter { $0.value >= target }.keys.min()
+                return badge(id, unlocked: best >= target, progress: best / target,
+                             text: "\(DurationFormatter.shortHours(min(best, target)))/4h",
+                             date: firstKey.flatMap { CalendarDayHelper.date(fromKey: $0, calendar: calendar) })
             }
         }
     }
@@ -119,6 +134,8 @@ public enum BadgeEngine: Sendable {
         case .centurion100: return ("百小时达人", "Centurion", "累计实验时长 100 小时", "hourglass")
         case .legend500: return ("五百小时传说", "Five-Hundred Legend", "累计实验时长 500 小时", "star.circle")
         case .logKeeper10: return ("日理万机", "Log Keeper", "在 10 个不同日期写下实验笔记", "book.closed")
+        case .firstFifteen: return ("十五分钟破冰", "First 15 Minutes", "完成一次 15 分钟以上的专注", "timer")
+        case .peakFourHours: return ("巅峰四小时", "Peak 4 Hours", "单个自然日累计达到 4 小时深度专注", "sun.max.fill")
         }
     }
 }

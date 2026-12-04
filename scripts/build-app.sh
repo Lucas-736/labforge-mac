@@ -12,14 +12,14 @@
 #   7. Optional: install to /Applications (--install)
 #
 # Usage:
-#   ./scripts/build-app.sh [--install] [--skip-tests] [--version 1.0.0] [--build-number 1]
+#   ./scripts/build-app.sh [--install] [--skip-tests] [--version 1.3.0] [--build-number 1]
 #
 
 set -euo pipefail
 
 # --- Defaults ---------------------------------------------------------------
-VERSION="1.0.0"
-BUILD_NUMBER="1"
+VERSION="1.3.0"
+BUILD_NUMBER="4"
 INSTALL=0
 SKIP_TESTS=0
 
@@ -185,6 +185,12 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<PLIST
 	<true/>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>LabForge 会读取您的今日固定日程来计算专注空档，并在您主动操作时于 Apple 日历中新建、修改或删除硬日程。所有日历数据仅在本机读写，绝不会上传到任何服务器。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>LabForge 会读取您的今日固定日程来计算专注空档，并在您主动操作时于 Apple 日历中新建、修改或删除硬日程。所有日历数据仅在本机读写，绝不会上传到任何服务器。</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>LabForge 会在您主动操作时向 Apple 日历添加硬日程。所有日历数据仅在本机写入，绝不会上传到任何服务器。</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © LabForge. All rights reserved.</string>
 	<key>CFBundleInfoDictionaryVersion</key>

@@ -34,6 +34,12 @@ struct ReportCardSnapshot {
     var researchFocus: String = ""
     var weeklySeconds: TimeInterval = 0
     var weeklyTargetSeconds: TimeInterval = 0
+    /// v1.2: today's core tasks (≤ 3) as (title, isCompleted); empty when none were planned.
+    var coreTasks: [(title: String, isCompleted: Bool)] = []
+
+    var completedCoreTaskCount: Int { coreTasks.filter(\.isCompleted).count }
+    /// Peak 4 Hours / daily target reached.
+    var reachedPeakTarget: Bool { targetSeconds > 0 && todaySeconds >= targetSeconds }
 
     var weeklyProgress: Double { weeklyTargetSeconds > 0 ? min(weeklySeconds / weeklyTargetSeconds, 1) : 0 }
 
@@ -184,12 +190,18 @@ struct ReportCardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var targetLabel: String {
+        abs(snapshot.targetSeconds - 4 * 3600) < 1
+            ? "巅峰 4 小时"
+            : "每日目标 \(DurationFormatter.shortHours(snapshot.targetSeconds))"
+    }
+
     private var progress: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("每日目标")
+                Text(snapshot.reachedPeakTarget ? "\(targetLabel) · 已达成" : targetLabel)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(p.muted)
+                    .foregroundStyle(snapshot.reachedPeakTarget ? p.primary : p.muted)
                 Spacer()
                 Text("\(Int((snapshot.targetProgress * 100).rounded()))% · 目标 \(DurationFormatter.shortHours(snapshot.targetSeconds))")
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
@@ -235,9 +247,38 @@ struct ReportCardView: View {
 
     private var journal: some View {
         HStack(alignment: .top, spacing: 16) {
-            journalColumn(title: "今日实验目标", text: snapshot.goal.isEmpty ? "未设定目标 —— 自由探索的一天。" : snapshot.goal)
+            if snapshot.coreTasks.isEmpty {
+                journalColumn(title: "今日实验目标", text: snapshot.goal.isEmpty ? "未设定目标 —— 自由探索的一天。" : snapshot.goal)
+            } else {
+                coreTasksColumn
+            }
             journalColumn(title: "科研日志摘录", text: snapshot.log.isEmpty ? "今天还没有写下日志。" : snapshot.log)
         }
+    }
+
+    private var coreTasksColumn: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("今日核心正事 · \(snapshot.completedCoreTaskCount)/\(snapshot.coreTasks.count)")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(p.ink)
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(Array(snapshot.coreTasks.prefix(3).enumerated()), id: \.offset) { _, task in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: task.isCompleted ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(task.isCompleted ? p.primary : p.muted)
+                        Text(task.title)
+                            .font(.system(size: 12.5, weight: .regular))
+                            .foregroundStyle(task.isCompleted ? p.body : p.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(p.surfaceCard))
     }
 
     private func journalColumn(title: String, text: String) -> some View {
@@ -297,7 +338,10 @@ struct ReportCardView: View {
             return snapshot.isActive ? "实验刚刚开始，\n今天的故事正在书写。" : "今天还没有打卡，\n明天的实验室见。"
         }
         let duration = DurationFormatter.humanReadable(snapshot.todaySeconds)
-        if snapshot.targetProgress >= 1 { return "今日目标达成，\n在实验室铸下 \(duration)。" }
+        if snapshot.targetProgress >= 1 { return "\(targetLabel)达成，\n今日铸下 \(duration)。" }
+        if !snapshot.coreTasks.isEmpty && snapshot.completedCoreTaskCount == snapshot.coreTasks.count {
+            return "今日正事已赢，\n专注铸下 \(duration)。"
+        }
         return "今天在实验室\n铸下 \(duration)。"
     }
 

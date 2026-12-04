@@ -166,6 +166,16 @@ enum ClaudePalette {
         }
     }
 
+    /// Calm Eisenhower quadrant tone, strictly from DESIGN.md tokens.
+    static func quadrant(_ quadrant: EisenhowerQuadrant) -> Color {
+        switch quadrant {
+        case .urgentImportant: return primary
+        case .importantNotUrgent: return accentAmber
+        case .urgentNotImportant: return accentTeal
+        case .neither: return mutedSoft
+        }
+    }
+
     /// 3px coral focus ring at 15% alpha (`text-input-focused`).
     static let focusRing = Color(hex: 0xCC785C, opacity: 0.15)
 }

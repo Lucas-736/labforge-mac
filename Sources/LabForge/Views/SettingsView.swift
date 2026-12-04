@@ -597,6 +597,23 @@ private struct FocusGuardAndCaptureSection: View {
             }
             ClaudeDivider(color: ClaudePalette.hairlineSoft)
 
+            SettingsRow(icon: "moon.circle", title: "专注时自动开启 macOS 专注模式",
+                        detail: "开始专注自动开启系统「勿扰模式」屏蔽通知，收工自动恢复；基于 Apple 官方「快捷指令」，无需辅助功能权限") {
+                Toggle("", isOn: $vm.autoSystemFocusEnabled)
+                    .toggleStyle(.switch)
+                    .tint(ClaudePalette.primary)
+                    .labelsHidden()
+                    .disabled(!viewModel.isSystemFocusAvailable)
+            }
+            if viewModel.autoSystemFocusEnabled {
+                SystemFocusSetupPanel()
+                    .padding(.leading, 44)
+            } else if let pendingOff = viewModel.pendingSystemFocusCleanupOffShortcut {
+                PendingFocusCleanupBanner(shortcutName: pendingOff)
+                    .padding(.leading, 44)
+            }
+            ClaudeDivider(color: ClaudePalette.hairlineSoft)
+
             SettingsRow(icon: "sunrise", title: "温和开机首单提示",
                         detail: "每天第一次打开时，邀请你先专注 15 分钟（并带上昨晚写下的第一步）") {
                 Toggle("", isOn: $vm.gentleWakePromptEnabled)
@@ -618,6 +635,154 @@ private struct FocusGuardAndCaptureSection: View {
     }
 }
 
+/// Status + the two ON / OFF shortcuts LabForge runs through `/usr/bin/shortcuts`.
+private struct SystemFocusSetupPanel: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            StatusBanner(text: statusText, tone: tone)
+            if let pendingOff = viewModel.pendingSystemFocusCleanupOffShortcut {
+                PendingFocusCleanupBanner(shortcutName: pendingOff)
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                ShortcutRow(kind: .turnOn, title: "开始专注时（开启勿扰）")
+                ClaudeDivider(color: ClaudePalette.hairlineSoft)
+                ShortcutRow(kind: .turnOff, title: "结束专注时（关闭勿扰）")
+            }
+            .padding(.horizontal, 14)
+            .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+            .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+                .strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+
+            HStack(spacing: 14) {
+                Button {
+                    viewModel.refreshInstalledShortcuts()
+                } label: {
+                    Label(viewModel.isRefreshingShortcuts ? "刷新中…" : "刷新列表", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+                .disabled(viewModel.isRefreshingShortcuts)
+                Button {
+                    viewModel.openShortcutsApp()
+                } label: {
+                    Label("打开快捷指令 App", systemImage: "square.stack.3d.up")
+                }
+                .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.accentForeground))
+                Spacer(minLength: 0)
+            }
+            Text("想改用其他专注模式（如「工作」），在「快捷指令」App 里编辑对应指令即可。")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.mutedSoft)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear { viewModel.refreshInstalledShortcuts() }
+    }
+
+    private var missingCount: Int {
+        [viewModel.isFocusOnShortcutInstalled, viewModel.isFocusOffShortcutInstalled].filter { !$0 }.count
+    }
+
+    private var statusText: String {
+        if !viewModel.isSystemFocusAvailable { return SystemFocusService.SystemFocusError.cliUnavailable.localizedDescription }
+        if let error = viewModel.systemFocusLastError { return error }
+        if !viewModel.hasLoadedShortcuts { return "正在读取「快捷指令」列表…" }
+        if missingCount == 0 {
+            return viewModel.showsSystemFocusPill ? "已就绪 · 当前专注中，系统勿扰已由 LabForge 开启" : "已就绪 · 下次开始专注将自动开启勿扰，收工自动关闭"
+        }
+        return "还差 \(missingCount) 个快捷指令：点「一键添加」，在「快捷指令」里确认添加后切回即可"
+    }
+
+    private var tone: StatusBanner.Tone {
+        if !viewModel.isSystemFocusAvailable || viewModel.systemFocusLastError != nil
+            || viewModel.pendingSystemFocusCleanupOffShortcut != nil { return .warn }
+        if !viewModel.hasLoadedShortcuts { return .neutral }
+        return missingCount == 0 ? .ok : .warn
+    }
+}
+
+private struct PendingFocusCleanupBanner: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    let shortcutName: String
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(ClaudePalette.warning)
+            Text("上次收工未能自动运行「\(shortcutName)」关闭勿扰，系统勿扰可能仍处于开启状态。")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.body)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            Button("重试关闭勿扰", action: viewModel.retryPendingSystemFocusCleanup)
+                .buttonStyle(ClaudeSecondaryButtonStyle(height: 26, compact: true))
+                .fixedSize()
+            Button("我已手动关闭", action: viewModel.dismissPendingSystemFocusCleanup)
+                .buttonStyle(ClaudeTextButtonStyle(color: ClaudePalette.mutedSoft))
+                .fixedSize()
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceCard))
+        .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous)
+            .strokeBorder(ClaudePalette.warning.opacity(0.4), lineWidth: 1))
+    }
+}
+
+private struct ShortcutRow: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+    let kind: SystemFocusService.ShortcutKind
+    let title: String
+
+    var body: some View {
+        let installed = viewModel.isShortcutInstalled(kind)
+        HStack(spacing: 10) {
+            Circle()
+                .fill(installed ? ClaudePalette.success : ClaudePalette.accentAmber)
+                .frame(width: 7, height: 7)
+            Text(title)
+                .font(ClaudeTypography.bodySM)
+                .foregroundStyle(ClaudePalette.ink)
+                .lineLimit(1)
+                .fixedSize()
+            Spacer(minLength: 8)
+            Picker("", selection: selection) {
+                ForEach(viewModel.shortcutPickerOptions(for: kind), id: \.self) { name in
+                    Text(name).tag(name)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(maxWidth: 220)
+            if installed {
+                Button(viewModel.isTestingFocusShortcut == kind ? "运行中…" : "测试") {
+                    viewModel.testSystemFocusShortcut(kind)
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
+                .disabled(viewModel.isTestingFocusShortcut != nil)
+                .fixedSize()
+            } else {
+                Button(viewModel.isInstallingFocusShortcut == kind ? "生成中…" : "一键添加") {
+                    viewModel.installSystemFocusShortcut(kind)
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle(compact: true))
+                .disabled(viewModel.isInstallingFocusShortcut != nil || !viewModel.isSystemFocusAvailable)
+                .fixedSize()
+            }
+        }
+        .padding(.vertical, 9)
+    }
+
+    private var selection: Binding<String> {
+        Binding(get: { viewModel.shortcutName(for: kind) },
+                set: { name in
+                    if kind == .turnOn { viewModel.focusOnShortcutName = name } else { viewModel.focusOffShortcutName = name }
+                })
+    }
+}
+
 // MARK: - Calendar anchors, single-task wall & shutdown ritual
 
 private struct CalendarWallShutdownSection: View {
@@ -629,17 +794,26 @@ private struct CalendarWallShutdownSection: View {
             ClaudeCardHeader(title: "日历锚点、单任务隔离与强制关机",
                              subtitle: "日历只放不可挪动的时间锚点；专注时只看一件事；到点就下班。")
 
-            SettingsRow(icon: "calendar", title: "只读同步 Apple 日历",
-                        detail: "读取今日固定日程，用来计算空档与「刚好推 N 分钟」；绝不修改或上传日历") {
+            SettingsRow(icon: "calendar", title: "同步 Apple 日历（双向读写）",
+                        detail: "读取今日固定日程来计算空档与「刚好推 N 分钟」，也可在 LabForge 里直接增删改硬日程并立即同步；只碰硬日程、不碰待办，数据只在本机读写、绝不上传") {
                 Toggle("", isOn: Binding(get: { viewModel.calendarIntegrationEnabled },
                                          set: { viewModel.setCalendarIntegrationEnabled($0) }))
                     .toggleStyle(.switch)
                     .tint(ClaudePalette.primary)
                     .labelsHidden()
             }
-            StatusBanner(text: viewModel.calendarStatusText, tone: calendarTone)
-                .padding(.leading, 44)
+            HStack(alignment: .center, spacing: 10) {
+                StatusBanner(text: viewModel.calendarStatusText, tone: calendarTone)
+                if viewModel.calendarAccessStatus == .denied || viewModel.calendarAccessStatus == .writeOnly {
+                    Button("打开系统日历设置", action: viewModel.openCalendarPrivacySettings)
+                        .buttonStyle(ClaudeSecondaryButtonStyle(height: 30, compact: true))
+                        .fixedSize()
+                }
+            }
+            .padding(.leading, 44)
             if viewModel.calendarIntegrationEnabled && viewModel.calendarAccessStatus == .authorized {
+                DefaultWriteCalendarPicker()
+                    .padding(.leading, 44)
                 CalendarSelectorList()
                     .padding(.leading, 44)
             }
@@ -690,6 +864,44 @@ private struct CalendarWallShutdownSection: View {
     }
 }
 
+/// Which writable Apple calendar new hard events go to ("" = follow the system default).
+private struct DefaultWriteCalendarPicker: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        @Bindable var vm = viewModel
+        let writable = viewModel.writableSystemCalendars
+        HStack(spacing: 12) {
+            Text("默认写入日历")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.muted)
+            if writable.isEmpty {
+                Text("暂无可写入的日历（当前日历均为只读或订阅），新建硬日程将仅保存在 LabForge。")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Picker("", selection: $vm.defaultWriteCalendarID) {
+                    Text("自动（优先读取范围内的默认/可写日历）").tag("")
+                    // Keep a stale saved ID selectable so the picker never shows an invalid selection.
+                    if !viewModel.defaultWriteCalendarID.isEmpty,
+                       !writable.contains(where: { $0.id == viewModel.defaultWriteCalendarID }) {
+                        Text("已不可用的日历（将自动选择）").tag(viewModel.defaultWriteCalendarID)
+                    }
+                    ForEach(writable) { info in
+                        Text(info.sourceTitle.isEmpty ? info.title : "\(info.title)（\(info.sourceTitle)）")
+                            .tag(info.id)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 320, alignment: .leading)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+}
+
 private struct CalendarSelectorList: View {
     @Environment(LabForgeViewModel.self) private var viewModel
 
@@ -698,7 +910,7 @@ private struct CalendarSelectorList: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(viewModel.data.settings.selectedCalendarIDs.isEmpty
-                     ? "默认全部个人日历（不含订阅与生日）· 勾选后只读取所选日历"
+                     ? "默认全部个人日历（不含订阅与生日）· 勾选后只同步所选日历"
                      : "已选 \(viewModel.data.settings.selectedCalendarIDs.count) 个日历")
                     .font(ClaudeTypography.caption)
                     .foregroundStyle(ClaudePalette.muted)
@@ -754,6 +966,11 @@ private struct CalendarSelectorList: View {
                 Text("订阅")
                     .font(ClaudeTypography.caption)
                     .foregroundStyle(ClaudePalette.mutedSoft)
+            } else if !info.allowsContentModifications {
+                Text("只读")
+                    .font(ClaudeTypography.caption)
+                    .foregroundStyle(ClaudePalette.mutedSoft)
+                    .help("此日历不允许修改，LabForge 只会读取其中的日程")
             }
         }
         .padding(.vertical, 7)

@@ -4,6 +4,7 @@ import SwiftUI
 struct TodayDashboardView: View {
     @Environment(LabForgeViewModel.self) private var viewModel
     @State private var isEditingProfile = false
+    @State private var isAddingCompactHardEvent = false
 
     var body: some View {
         @Bindable var vm = viewModel
@@ -56,8 +57,10 @@ struct TodayDashboardView: View {
                     HStack(alignment: .top, spacing: 20) {
                         GoalAndLogCard()
                         VStack(alignment: .leading, spacing: 20) {
-                            if !viewModel.todayHardEvents.isEmpty {
-                                HardEventsCard(compact: true)
+                            if !viewModel.todayHardEvents.isEmpty
+                                || isAddingCompactHardEvent
+                                || viewModel.hiddenWrittenCalendarPrompt != nil {
+                                HardEventsCard(compact: true, externalIsAdding: $isAddingCompactHardEvent)
                             }
                             TodaySessionsCard()
                         }
@@ -127,6 +130,10 @@ private struct HeroCheckInCard: View {
                         Text(stateCaption)
                             .font(ClaudeTypography.caption)
                             .foregroundStyle(ClaudePalette.muted)
+                        if viewModel.showsSystemFocusPill {
+                            ClaudeBadgePill(text: "勿扰中", systemImage: "moon.fill", style: .neutral)
+                                .help("系统勿扰已由 LabForge 开启，收工后自动关闭")
+                        }
                     }
                     Spacer()
                     ClaudeBadgePill(text: rank.currentRank.title, systemImage: rank.currentRank.symbolName, style: .neutral)

@@ -60,11 +60,141 @@ private func tempStore() -> LabPersistenceStore {
             #expect(throws: DecodingError.self) { _ = try LabPersistenceStore.makeDecoder().decode(HardEvent.self, from: Data(bad.utf8)) }
         }
     }
+
+    @Test func appleCalendarWriteMetadata() throws {
+        let manual = HardEvent(title: "组会", startTime: d(2026, 12, 3, 9), endTime: d(2026, 12, 3, 10))
+        #expect(manual.externalEventID.isEmpty && manual.calendarID.isEmpty)
+        #expect(!manual.isReadOnly && !manual.isRecurring && manual.canEdit)
+
+        let writable = HardEvent(id: "ek-1-1", title: "上课", startTime: d(2026, 12, 3, 9), endTime: d(2026, 12, 3, 10),
+                                 source: .systemCalendar, externalEventID: "ek-1", calendarID: "cal-A",
+                                 isReadOnly: false, isRecurring: true)
+        #expect(writable.canEdit && writable.isRecurring && writable.externalEventID == "ek-1" && writable.calendarID == "cal-A")
+
+        let readOnly = HardEvent(id: "ek-2-1", title: "节假日", startTime: d(2026, 12, 3, 0), endTime: d(2026, 12, 3, 0),
+                                 isAllDay: true, source: .systemCalendar, externalEventID: "ek-2", calendarID: "cal-H",
+                                 isReadOnly: true)
+        #expect(!readOnly.canEdit)
+        // A manual event is always editable even if the flag were somehow set.
+        var odd = manual
+        odd.isReadOnly = true
+        #expect(odd.canEdit)
+
+        for e in [writable, readOnly] {
+            let enc = try LabPersistenceStore.makeEncoder().encode(e)
+            #expect(try LabPersistenceStore.makeDecoder().decode(HardEvent.self, from: enc) == e)
+        }
+
+        let legacy = #"{"id":"old","title":"旧日程","startTime":"2026-12-03T06:00:00Z","endTime":"2026-12-03T07:00:00Z","source":"systemCalendar"}"#
+        let old = try LabPersistenceStore.makeDecoder().decode(HardEvent.self, from: Data(legacy.utf8))
+        #expect(old.externalEventID.isEmpty && old.calendarID.isEmpty && !old.isReadOnly && !old.isRecurring && old.canEdit)
+
+        let messy = #"{"id":"m","title":"脏数据","startTime":"2026-12-03T06:00:00Z","endTime":"2026-12-03T07:00:00Z","externalEventID":5,"calendarID":null,"isReadOnly":"yes","isRecurring":1,"isDetached":"no","occurrenceStartTime":"bad"}"#
+        let m = try LabPersistenceStore.makeDecoder().decode(HardEvent.self, from: Data(messy.utf8))
+        #expect(m.externalEventID.isEmpty && m.calendarID.isEmpty && !m.isReadOnly && !m.isDetached && m.occurrenceStartTime == nil)
+
+        // Single writable system event can move calendars; recurring & detached cannot.
+        let single = HardEvent(id: "ek-s", title: "单次", startTime: d(2026, 12, 3, 9), endTime: d(2026, 12, 3, 10),
+                               source: .systemCalendar, externalEventID: "s1", calendarID: "cal-A")
+        #expect(single.canMoveCalendar && !single.supportsFutureRecurrenceSpan)
+        #expect(!writable.canMoveCalendar && writable.supportsFutureRecurrenceSpan)
+
+        // Detached occurrence forces `isRecurring == true` and disables `.futureEvents` & calendar move.
+        let detached = HardEvent(id: "ek-d", title: "改期组会", startTime: d(2026, 12, 3, 15), endTime: d(2026, 12, 3, 16),
+                                 source: .systemCalendar, externalEventID: "rec-1", calendarID: "cal-A",
+                                 isRecurring: false, isDetached: true, occurrenceStartTime: d(2026, 12, 3, 14))
+        #expect(detached.isRecurring && detached.isDetached && detached.canEdit)
+        #expect(!detached.canMoveCalendar && !detached.supportsFutureRecurrenceSpan)
+        let detachedData = try LabPersistenceStore.makeEncoder().encode(detached)
+        #expect(try LabPersistenceStore.makeDecoder().decode(HardEvent.self, from: detachedData) == detached)
+    }
 }
 
 // MARK: - CalendarGapEngine
 
 @Suite struct CalendarGapEngineTests {
+    @Test func allDayRangeIndependentOfHiddenTimesAndDST() throws {
+        // Hidden hour/minute components must never alter the inclusive day range (P1-2 regression).
+        let rMidnight = try #require(CalendarGapEngine.validatedAllDayRange(
+            start: d(2026, 12, 4, 0, 0), end: d(2026, 12, 5, 0, 0), calendar: cal))
+        let rOneAM = try #require(CalendarGapEngine.validatedAllDayRange(
+            start: d(2026, 12, 4, 9, 30), end: d(2026, 12, 5, 1, 0), calendar: cal))
+        let rLateNight = try #require(CalendarGapEngine.validatedAllDayRange(
+            start: d(2026, 12, 4, 23, 59), end: d(2026, 12, 5, 23, 59), calendar: cal))
+        #expect(rMidnight == rOneAM && rOneAM == rLateNight)
+        #expect(rMidnight.startDay == d(2026, 12, 4) && rMidnight.endDay == d(2026, 12, 5))
+
+        // Inverted calendar days must be rejected even if times differ.
+        #expect(CalendarGapEngine.validatedAllDayRange(
+            start: d(2026, 12, 5, 0, 0), end: d(2026, 12, 4, 23, 59), calendar: cal) == nil)
+
+        // EventKit bounds: inclusive startDay ... inclusive endDay (independent of hidden times).
+        let ek2Day = CalendarGapEngine.eventKitAllDayBounds(for: rMidnight, calendar: cal)
+        #expect(ek2Day.start == d(2026, 12, 4) && ek2Day.end == d(2026, 12, 5))
+        // EventKit read-back for a 2-day event (Dec 4 00:00 ... Dec 5 23:59:59) round-trips losslessly.
+        #expect(CalendarGapEngine.inclusiveAllDayRange(
+            startTime: d(2026, 12, 4, 0, 0), endTime: d(2026, 12, 5, 23, 59, 59), calendar: cal) == rMidnight)
+        // EventKit read-back for a 1-day event (Dec 4 00:00 ... Dec 4 23:59:59) or zero-length round-trips to 1 day.
+        let oneDay = CalendarGapEngine.InclusiveDayRange(startDay: d(2026, 12, 4), endDay: d(2026, 12, 4))
+        #expect(CalendarGapEngine.inclusiveAllDayRange(
+            startTime: d(2026, 12, 4, 0, 0), endTime: d(2026, 12, 4, 23, 59, 59), calendar: cal) == oneDay)
+        #expect(CalendarGapEngine.inclusiveAllDayRange(
+            startTime: d(2026, 12, 4, 0, 0), endTime: d(2026, 12, 4, 0, 0), calendar: cal) == oneDay)
+
+        // Local storage bounds: [startDay 00:00, (endDay + 1) 00:00), matching `events(on:)` cleanly.
+        let local2Day = CalendarGapEngine.localAllDayStorageBounds(for: rMidnight, calendar: cal)
+        #expect(local2Day.start == d(2026, 12, 4) && local2Day.end == d(2026, 12, 6))
+        #expect(CalendarGapEngine.inclusiveAllDayRange(startTime: local2Day.start, endTime: local2Day.end, calendar: cal) == rMidnight)
+        let storedEvent = HardEvent(id: "conf", title: "学术会议", startTime: local2Day.start, endTime: local2Day.end, isAllDay: true)
+        #expect(CalendarGapEngine.events(on: d(2026, 12, 3, 12), from: [storedEvent], calendar: cal).isEmpty)
+        #expect(CalendarGapEngine.events(on: d(2026, 12, 4, 12), from: [storedEvent], calendar: cal).count == 1)
+        #expect(CalendarGapEngine.events(on: d(2026, 12, 5, 12), from: [storedEvent], calendar: cal).count == 1)
+        #expect(CalendarGapEngine.events(on: d(2026, 12, 6, 12), from: [storedEvent], calendar: cal).isEmpty)
+
+        // DST transitions (America/Los_Angeles: 2026-03-08 23h spring-forward & 2026-11-01 25h fall-back).
+        var dstCal = Calendar(identifier: .gregorian)
+        dstCal.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        func dstDate(_ y: Int, _ m: Int, _ day: Int, _ h: Int = 0, _ min: Int = 0) -> Date {
+            dstCal.date(from: DateComponents(year: y, month: m, day: day, hour: h, minute: min))!
+        }
+        for (m, startD, endD, nextD) in [(3, 7, 9, 10), (11, 1, 2, 3)] {
+            let range = try #require(CalendarGapEngine.validatedAllDayRange(
+                start: dstDate(2026, m, startD, 12), end: dstDate(2026, m, endD, 0), calendar: dstCal))
+            let stored = CalendarGapEngine.localAllDayStorageBounds(for: range, calendar: dstCal)
+            #expect(stored.start == dstDate(2026, m, startD, 0))
+            #expect(stored.end == dstDate(2026, m, nextD, 0))
+            #expect(CalendarGapEngine.inclusiveAllDayRange(startTime: stored.start, endTime: stored.end, calendar: dstCal) == range)
+            let ek = CalendarGapEngine.eventKitAllDayBounds(for: range, calendar: dstCal)
+            #expect(ek.start == dstDate(2026, m, startD, 0) && ek.end == dstDate(2026, m, endD, 0))
+        }
+
+        // Midnight-DST transition (America/Sao_Paulo 2018-11-04 jumps 00:00 -> 01:00).
+        var brCal = Calendar(identifier: .gregorian)
+        brCal.timeZone = try #require(TimeZone(identifier: "America/Sao_Paulo"))
+        func brNoon(_ day: Int) -> Date {
+            brCal.date(from: DateComponents(year: 2018, month: 11, day: day, hour: 12))!
+        }
+        // 1-day event on Nov 4 must appear ONLY on Nov 4 (not bleed into Nov 5) and round-trip to 1 day.
+        let nov4Range = try #require(CalendarGapEngine.validatedAllDayRange(start: brNoon(4), end: brNoon(4), calendar: brCal))
+        let nov4Stored = CalendarGapEngine.localAllDayStorageBounds(for: nov4Range, calendar: brCal)
+        #expect(nov4Stored.start == brCal.startOfDay(for: brNoon(4)))
+        #expect(nov4Stored.end == brCal.startOfDay(for: brNoon(5)))
+        #expect(CalendarGapEngine.inclusiveAllDayRange(startTime: nov4Stored.start, endTime: nov4Stored.end, calendar: brCal) == nov4Range)
+        let nov4Event = HardEvent(id: "br4", title: "当日全天", startTime: nov4Stored.start, endTime: nov4Stored.end, isAllDay: true)
+        #expect(CalendarGapEngine.events(on: brNoon(3), from: [nov4Event], calendar: brCal).isEmpty)
+        #expect(CalendarGapEngine.events(on: brNoon(4), from: [nov4Event], calendar: brCal).count == 1)
+        #expect(CalendarGapEngine.events(on: brNoon(5), from: [nov4Event], calendar: brCal).isEmpty)
+
+        // 1-day event on Nov 3 ends at Nov 4's startOfDay (01:00) and must round-trip strictly to Nov 3.
+        let nov3Range = try #require(CalendarGapEngine.validatedAllDayRange(start: brNoon(3), end: brNoon(3), calendar: brCal))
+        let nov3Stored = CalendarGapEngine.localAllDayStorageBounds(for: nov3Range, calendar: brCal)
+        #expect(nov3Stored.end == brCal.startOfDay(for: brNoon(4)))
+        #expect(CalendarGapEngine.inclusiveAllDayRange(startTime: nov3Stored.start, endTime: nov3Stored.end, calendar: brCal) == nov3Range)
+        let nov3Event = HardEvent(id: "br3", title: "前日全天", startTime: nov3Stored.start, endTime: nov3Stored.end, isAllDay: true)
+        #expect(CalendarGapEngine.events(on: brNoon(3), from: [nov3Event], calendar: brCal).count == 1)
+        #expect(CalendarGapEngine.events(on: brNoon(4), from: [nov3Event], calendar: brCal).isEmpty)
+    }
+
     @Test func recommendedMinutesBoundaries() {
         let m = { (min: Double) in CalendarGapEngine.recommendedFocusMinutes(forAvailableSeconds: min * 60) }
         #expect(m(120) == 45 && m(50) == 45 && m(49.99) == 30 && m(35) == 30 && m(34.99) == 25)
@@ -212,6 +342,29 @@ private func tempStore() -> LabPersistenceStore {
         let full = LabSettings(calendarIntegrationEnabled: true, selectedCalendarIDs: ["cal-1"], singleTaskWallModeEnabled: false,
                                shutdownEnabled: true, shutdownHour: 21, shutdownMinute: 45)
         #expect(try JSONDecoder().decode(LabSettings.self, from: JSONEncoder().encode(full)) == full)
+    }
+
+    @Test func defaultWriteCalendarIDTrimEncodeAndLegacyDecode() throws {
+        #expect(LabSettings().defaultWriteCalendarID.isEmpty)
+        var s = LabSettings(defaultWriteCalendarID: "  cal-W \n")
+        #expect(s.defaultWriteCalendarID == "cal-W")
+        s.defaultWriteCalendarID = " cal-X "
+        #expect(s.defaultWriteCalendarID == "cal-X")
+        s.defaultWriteCalendarID = "   "
+        #expect(s.defaultWriteCalendarID.isEmpty)
+
+        let full = LabSettings(defaultWriteCalendarID: "cal-Y")
+        let data = try JSONEncoder().encode(full)
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        #expect(object?["defaultWriteCalendarID"] as? String == "cal-Y")
+        #expect(try JSONDecoder().decode(LabSettings.self, from: data) == full)
+
+        let legacy = #"{"calendarIntegrationEnabled":true,"selectedCalendarIDs":["a"]}"#
+        #expect(try JSONDecoder().decode(LabSettings.self, from: Data(legacy.utf8)).defaultWriteCalendarID.isEmpty)
+        let messy = #"{"defaultWriteCalendarID":42}"#
+        #expect(try JSONDecoder().decode(LabSettings.self, from: Data(messy.utf8)).defaultWriteCalendarID.isEmpty)
+        let padded = #"{"defaultWriteCalendarID":"  cal-Z  "}"#
+        #expect(try JSONDecoder().decode(LabSettings.self, from: Data(padded.utf8)).defaultWriteCalendarID == "cal-Z")
     }
 
     @Test func storeRoundTripAndLegacyFile() throws {

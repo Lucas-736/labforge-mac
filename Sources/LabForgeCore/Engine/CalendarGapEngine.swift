@@ -161,6 +161,66 @@ public enum CalendarGapEngine: Sendable {
         return CalendarDayHelper.dateKey(for: nextDayStart, calendar: calendar)
     }
 
+    /// Inclusive local calendar-day span `[startDay ... endDay]` for an all-day event (both normalized to startOfDay).
+    public struct InclusiveDayRange: Sendable, Equatable, Hashable {
+        public var startDay: Date
+        public var endDay: Date
+
+        public init(startDay: Date, endDay: Date) {
+            self.startDay = startDay
+            self.endDay = max(startDay, endDay)
+        }
+    }
+
+    // MARK: All-day date conversions
+
+    /// Extracts the inclusive local calendar-day span from a stored or EventKit all-day event.
+    /// Handles exclusive start-of-next-day ends (`Dec 4 00:00 ..< Dec 5 00:00` → Dec 4, including
+    /// midnight-DST days whose `startOfDay` is `01:00`), EventKit inclusive ends (`Dec 4 00:00 ... Dec 4 23:59:59`
+    /// → Dec 4), and zero-length endpoints (`start == end` → Dec 4).
+    public static func inclusiveAllDayRange(startTime: Date, endTime: Date,
+                                            calendar: Calendar = .current) -> InclusiveDayRange {
+        let startDay = calendar.startOfDay(for: startTime)
+        guard endTime > startTime else { return InclusiveDayRange(startDay: startDay, endDay: startDay) }
+        let endDayStart = calendar.startOfDay(for: endTime)
+        if endDayStart == endTime {
+            // Subtract 1 second and re-normalize to `startOfDay` so midnight-DST transitions
+            // (e.g. America/Sao_Paulo 2018-11-04 starting at 01:00) land on the exact previous day start.
+            let previousDay = calendar.startOfDay(for: endDayStart.addingTimeInterval(-1))
+            return InclusiveDayRange(startDay: startDay, endDay: max(startDay, previousDay))
+        }
+        return InclusiveDayRange(startDay: startDay, endDay: max(startDay, endDayStart))
+    }
+
+    /// Builds a validated inclusive day range from two form dates, ignoring any hidden hours/minutes.
+    /// Returns `nil` when `end`'s calendar day precedes `start`'s calendar day.
+    public static func validatedAllDayRange(start: Date, end: Date,
+                                            calendar: Calendar = .current) -> InclusiveDayRange? {
+        let startDay = calendar.startOfDay(for: start)
+        let endDay = calendar.startOfDay(for: end)
+        guard endDay >= startDay else { return nil }
+        return InclusiveDayRange(startDay: startDay, endDay: endDay)
+    }
+
+    /// Converts an inclusive day range to local `HardEvent` storage bounds: `[startDay, startOf(endDay + 1))`.
+    /// Uses `dayBounds(for:)` so midnight-DST days (where `startOfDay` is `01:00`) never bleed into the next day.
+    public static func localAllDayStorageBounds(for range: InclusiveDayRange,
+                                                calendar: Calendar = .current) -> (start: Date, end: Date) {
+        let start = calendar.startOfDay(for: range.startDay)
+        let last = max(start, calendar.startOfDay(for: range.endDay))
+        let (_, exclusiveEnd) = dayBounds(for: last, calendar: calendar)
+        return (start, exclusiveEnd)
+    }
+
+    /// Converts an inclusive day range to EventKit `EKEvent` all-day bounds: `(startDay 00:00, endDay 00:00)`.
+    /// Independent of any hidden time-of-day components from date pickers.
+    public static func eventKitAllDayBounds(for range: InclusiveDayRange,
+                                            calendar: Calendar = .current) -> (start: Date, end: Date) {
+        let start = calendar.startOfDay(for: range.startDay)
+        let last = max(start, calendar.startOfDay(for: range.endDay))
+        return (start, last)
+    }
+
     // MARK: Helpers
 
     static func dayBounds(for day: Date, calendar: Calendar) -> (Date, Date) {

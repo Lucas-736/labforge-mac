@@ -19,7 +19,7 @@ set -euo pipefail
 
 # --- Defaults ---------------------------------------------------------------
 VERSION="1.3.0"
-BUILD_NUMBER="2"
+BUILD_NUMBER="3"
 INSTALL=0
 SKIP_TESTS=0
 
@@ -186,9 +186,11 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<PLIST
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>LabForge 仅以只读方式读取您的今日固定日程，用于在日历锚点之间计算可用专注空档，绝不会修改或上传任何日历数据。</string>
+	<string>LabForge 会读取您的今日固定日程来计算专注空档，并在您主动操作时于 Apple 日历中新建、修改或删除硬日程。所有日历数据仅在本机读写，绝不会上传到任何服务器。</string>
 	<key>NSCalendarsUsageDescription</key>
-	<string>LabForge 仅以只读方式读取您的今日固定日程，用于在日历锚点之间计算可用专注空档，绝不会修改或上传任何日历数据。</string>
+	<string>LabForge 会读取您的今日固定日程来计算专注空档，并在您主动操作时于 Apple 日历中新建、修改或删除硬日程。所有日历数据仅在本机读写，绝不会上传到任何服务器。</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>LabForge 会在您主动操作时向 Apple 日历添加硬日程。所有日历数据仅在本机写入，绝不会上传到任何服务器。</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © LabForge. All rights reserved.</string>
 	<key>CFBundleInfoDictionaryVersion</key>

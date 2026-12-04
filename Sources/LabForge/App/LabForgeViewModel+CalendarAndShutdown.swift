@@ -1,7 +1,8 @@
+import AppKit
 import Foundation
 import LabForgeCore
 
-/// v1.3: "日历 ≠ 待办" hard schedule (manual + read-only Apple Calendar), single-task「四堵墙」wall mode
+/// v1.3/v1.4: "日历 ≠ 待办" hard schedule (manual + bidirectional Apple Calendar), single-task「四堵墙」wall mode
 /// and the evening shutdown ritual. Calendar access, the shutdown reminder, the Power Nap and the ritual
 /// completion live in `LabForgeViewModel.swift` because they touch private services and timer state.
 extension LabForgeViewModel {
@@ -14,7 +15,32 @@ extension LabForgeViewModel {
 
     var calendarStatusText: String {
         CalendarSyncService.description(for: calendarAccessStatus, enabled: calendarIntegrationEnabled,
-                                        calendarCount: data.settings.selectedCalendarIDs.count)
+                                        calendarCount: data.settings.selectedCalendarIDs.count,
+                                        writableCount: writableSystemCalendars.count)
+    }
+
+    /// Apple calendars that accept new / edited events (empty unless connected & authorized).
+    var writableSystemCalendars: [CalendarSyncService.SystemCalendarInfo] {
+        systemCalendars.filter(\.allowsContentModifications)
+    }
+
+    var canWriteToAppleCalendar: Bool {
+        calendarIntegrationEnabled && calendarAccessStatus == .authorized && !writableSystemCalendars.isEmpty
+    }
+
+    /// Preferred Apple calendar for new hard events; `""` = follow the system default calendar.
+    var defaultWriteCalendarID: String {
+        get { data.settings.defaultWriteCalendarID }
+        set {
+            guard newValue != data.settings.defaultWriteCalendarID else { return }
+            updateSettings { $0.defaultWriteCalendarID = newValue }
+        }
+    }
+
+    /// Opens 系统设置 → 隐私与安全性 → 日历.
+    func openCalendarPrivacySettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") else { return }
+        NSWorkspace.shared.open(url)
     }
 
     func isCalendarSelected(id: String) -> Bool {
@@ -31,25 +57,131 @@ extension LabForgeViewModel {
 
     // MARK: Hard schedule — manual events
 
+    /// Adds a manual fixed-time or all-day event using normalized bounds. Returns an error message on failure.
+    func addManualHardEventResult(title: String, location: String = "",
+                                  schedule: CalendarSyncService.ScheduleInput) -> String? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            let msg = "请先写下日程名称。"
+            show(msg, .error)
+            return msg
+        }
+        let isAllDay: Bool
+        let start: Date
+        let end: Date
+        switch schedule {
+        case .allDay(let range):
+            guard range.endDay >= range.startDay else {
+                let msg = "结束日期不能早于开始日期。"
+                show(msg, .error)
+                return msg
+            }
+            let bounds = CalendarGapEngine.localAllDayStorageBounds(for: range, calendar: calendar)
+            isAllDay = true
+            start = bounds.start
+            end = bounds.end
+        case .timed(let s, let e):
+            guard e >= s else {
+                let msg = "结束时间不能早于开始时间。"
+                show(msg, .error)
+                return msg
+            }
+            isAllDay = false
+            start = s
+            end = e
+        }
+        let event = HardEvent(title: trimmed, startTime: start, endTime: end, isAllDay: isAllDay,
+                              location: location.trimmingCharacters(in: .whitespacesAndNewlines), source: .manual)
+        if let err = commitPlanningResult({ $0.manualEvents.append(event) }) {
+            show(err, .error)
+            return err
+        }
+        updateIdleClock()
+        show("已添加今日硬日程。", .success)
+        return nil
+    }
+
     /// Adds a manual fixed-time event. Returns `false` for an empty title, an inverted range or a failed save.
     @discardableResult
     func addManualHardEvent(title: String, startTime: Date, endTime: Date, isAllDay: Bool = false,
                             location: String = "") -> Bool {
+        let schedule: CalendarSyncService.ScheduleInput
+        if isAllDay {
+            let range = CalendarGapEngine.inclusiveAllDayRange(startTime: startTime, endTime: endTime, calendar: calendar)
+            schedule = .allDay(range)
+        } else {
+            schedule = .timed(start: startTime, end: endTime)
+        }
+        return addManualHardEventResult(title: title, location: location, schedule: schedule) == nil
+    }
+
+    /// Edits a manual event in place, preserving multi-day all-day ranges. Returns an error message on failure.
+    func updateManualHardEventResult(id: String, title: String, location: String,
+                                     schedule: CalendarSyncService.ScheduleInput) -> String? {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            show("请先写下日程名称。", .error)
-            return false
+            let msg = "请先写下日程名称。"
+            show(msg, .error)
+            return msg
         }
-        guard endTime >= startTime else {
-            show("结束时间不能早于开始时间。", .error)
-            return false
+        let isAllDay: Bool
+        let start: Date
+        let end: Date
+        switch schedule {
+        case .allDay(let range):
+            guard range.endDay >= range.startDay else {
+                let msg = "结束日期不能早于开始日期。"
+                show(msg, .error)
+                return msg
+            }
+            let bounds = CalendarGapEngine.localAllDayStorageBounds(for: range, calendar: calendar)
+            isAllDay = true
+            start = bounds.start
+            end = bounds.end
+        case .timed(let s, let e):
+            guard e >= s else {
+                let msg = "结束时间不能早于开始时间。"
+                show(msg, .error)
+                return msg
+            }
+            isAllDay = false
+            start = s
+            end = e
         }
-        let event = HardEvent(title: trimmed, startTime: startTime, endTime: endTime, isAllDay: isAllDay,
-                              location: location.trimmingCharacters(in: .whitespacesAndNewlines), source: .manual)
-        guard commitPlanning({ $0.manualEvents.append(event) }) else { return false }
+        guard let index = data.manualEvents.firstIndex(where: { $0.id == id }) else {
+            let msg = "找不到这条硬日程，可能已被删除。"
+            show(msg, .error)
+            return msg
+        }
+        var updated = data.manualEvents[index]
+        updated.title = trimmed
+        updated.isAllDay = isAllDay
+        updated.startTime = start
+        updated.endTime = end
+        updated.location = location.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let err = commitPlanningResult({ data in
+            if let i = data.manualEvents.firstIndex(where: { $0.id == id }) { data.manualEvents[i] = updated }
+        }) {
+            show(err, .error)
+            return err
+        }
         updateIdleClock()
-        show("已添加今日硬日程。", .success)
-        return true
+        show("已保存修改。", .success)
+        return nil
+    }
+
+    /// Edits a manual event in place. Returns `false` for an empty title, an inverted range or a failed save.
+    @discardableResult
+    func updateManualHardEvent(id: String, title: String, startTime: Date, endTime: Date, isAllDay: Bool,
+                               location: String) -> Bool {
+        let schedule: CalendarSyncService.ScheduleInput
+        if isAllDay {
+            let range = CalendarGapEngine.inclusiveAllDayRange(startTime: startTime, endTime: endTime, calendar: calendar)
+            schedule = .allDay(range)
+        } else {
+            schedule = .timed(start: startTime, end: endTime)
+        }
+        return updateManualHardEventResult(id: id, title: title, location: location, schedule: schedule) == nil
     }
 
     func deleteManualHardEvent(id: String) {

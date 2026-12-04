@@ -27,6 +27,12 @@ struct MainWorkbenchView: View {
                     .environment(viewModel)
                     .preferredColorScheme(viewModel.preferredColorScheme)
             }
+            .sheet(item: $vm.editingHardEvent) { event in
+                HardEventEditorSheet(event: event)
+                    .environment(viewModel)
+                    .preferredColorScheme(viewModel.preferredColorScheme)
+            }
+            .hardEventDeleteConfirmation($vm.pendingDeleteHardEvent, notice: $vm.pendingDeleteHardEventNotice)
         }
         .background(ClaudePalette.canvas)
         .sheet(isPresented: $vm.isReportSheetPresented) {

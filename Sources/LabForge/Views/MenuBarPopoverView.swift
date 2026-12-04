@@ -128,6 +128,18 @@ struct MenuBarPopoverView: View {
                         .font(ClaudeTypography.caption)
                         .foregroundStyle(ClaudePalette.muted)
                         .lineLimit(1)
+                    if viewModel.showsSystemFocusPill {
+                        Label("勿扰中", systemImage: "moon.fill")
+                            .font(ClaudeTypography.caption)
+                            .labelStyle(.titleAndIcon)
+                            .foregroundStyle(ClaudePalette.muted)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(ClaudePalette.surfaceCard))
+                            .help("系统勿扰已由 LabForge 开启，收工后自动关闭")
+                    }
                     Spacer(minLength: 4)
                     Text("\(DurationFormatter.menuBarDuration(viewModel.todayTotalSeconds)) / \(DurationFormatter.shortHours(viewModel.dailyTargetSeconds))")
                         .font(ClaudeTypography.number(11.5, weight: .medium))

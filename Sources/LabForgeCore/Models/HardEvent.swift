@@ -25,6 +25,18 @@ public struct HardEvent: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var location: String
     public var calendarTitle: String
     public var source: HardEventSource
+    /// Raw EventKit `eventIdentifier` for `.systemCalendar` events (`""` for manual events).
+    public var externalEventID: String
+    /// EventKit `calendarIdentifier` for `.systemCalendar` events (`""` for manual events).
+    public var calendarID: String
+    /// `true` for events from read-only / subscribed Apple calendars.
+    public var isReadOnly: Bool
+    /// `true` when the system event belongs to a recurring series (including detached occurrences).
+    public var isRecurring: Bool
+    /// `true` when the system event is a detached occurrence of a recurring series (`EKEvent.isDetached`).
+    public var isDetached: Bool
+    /// Canonical occurrence timestamp (`EKEvent.occurrenceDate`) for locating recurring/detached events.
+    public var occurrenceStartTime: Date?
 
     public init(
         id: String = UUID().uuidString,
@@ -34,7 +46,13 @@ public struct HardEvent: Codable, Sendable, Equatable, Hashable, Identifiable {
         isAllDay: Bool = false,
         location: String = "",
         calendarTitle: String = "",
-        source: HardEventSource = .manual
+        source: HardEventSource = .manual,
+        externalEventID: String = "",
+        calendarID: String = "",
+        isReadOnly: Bool = false,
+        isRecurring: Bool = false,
+        isDetached: Bool = false,
+        occurrenceStartTime: Date? = nil
     ) {
         self.id = id
         self.title = title
@@ -44,7 +62,22 @@ public struct HardEvent: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.location = location
         self.calendarTitle = calendarTitle
         self.source = source
+        self.externalEventID = externalEventID
+        self.calendarID = calendarID
+        self.isReadOnly = isReadOnly
+        self.isRecurring = isRecurring || isDetached
+        self.isDetached = isDetached
+        self.occurrenceStartTime = occurrenceStartTime
     }
+
+    /// Manual events are always editable; system events only when their calendar allows modifications.
+    public var canEdit: Bool { source == .manual || !isReadOnly }
+
+    /// Single non-recurring events can move across calendars; recurring & detached events stay in their calendar.
+    public var canMoveCalendar: Bool { source == .systemCalendar && !isReadOnly && !isRecurring && !isDetached }
+
+    /// Non-detached recurring events support choosing `.thisEvent` vs `.futureEvents`.
+    public var supportsFutureRecurrenceSpan: Bool { source == .systemCalendar && isRecurring && !isDetached }
 
     public var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -62,6 +95,7 @@ public struct HardEvent: Codable, Sendable, Equatable, Hashable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, startTime, endTime, isAllDay, location, calendarTitle, source
+        case externalEventID, calendarID, isReadOnly, isRecurring, isDetached, occurrenceStartTime
     }
 
     public init(from decoder: Decoder) throws {
@@ -78,7 +112,13 @@ public struct HardEvent: Codable, Sendable, Equatable, Hashable, Identifiable {
             isAllDay: (try? c.decodeIfPresent(Bool.self, forKey: .isAllDay)) ?? false,
             location: (try? c.decodeIfPresent(String.self, forKey: .location)) ?? "",
             calendarTitle: (try? c.decodeIfPresent(String.self, forKey: .calendarTitle)) ?? "",
-            source: (try? c.decodeIfPresent(HardEventSource.self, forKey: .source)) ?? .manual
+            source: (try? c.decodeIfPresent(HardEventSource.self, forKey: .source)) ?? .manual,
+            externalEventID: (try? c.decodeIfPresent(String.self, forKey: .externalEventID)) ?? "",
+            calendarID: (try? c.decodeIfPresent(String.self, forKey: .calendarID)) ?? "",
+            isReadOnly: (try? c.decodeIfPresent(Bool.self, forKey: .isReadOnly)) ?? false,
+            isRecurring: (try? c.decodeIfPresent(Bool.self, forKey: .isRecurring)) ?? false,
+            isDetached: (try? c.decodeIfPresent(Bool.self, forKey: .isDetached)) ?? false,
+            occurrenceStartTime: try? c.decodeIfPresent(Date.self, forKey: .occurrenceStartTime)
         )
     }
 
@@ -92,5 +132,11 @@ public struct HardEvent: Codable, Sendable, Equatable, Hashable, Identifiable {
         try c.encode(location, forKey: .location)
         try c.encode(calendarTitle, forKey: .calendarTitle)
         try c.encode(source, forKey: .source)
+        try c.encode(externalEventID, forKey: .externalEventID)
+        try c.encode(calendarID, forKey: .calendarID)
+        try c.encode(isReadOnly, forKey: .isReadOnly)
+        try c.encode(isRecurring, forKey: .isRecurring)
+        try c.encode(isDetached, forKey: .isDetached)
+        try c.encodeIfPresent(occurrenceStartTime, forKey: .occurrenceStartTime)
     }
 }

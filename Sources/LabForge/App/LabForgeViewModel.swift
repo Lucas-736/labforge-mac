@@ -144,8 +144,18 @@ final class LabForgeViewModel {
 
     private(set) var calendarAccessStatus: CalendarSyncService.AccessStatus = .notDetermined
     private(set) var systemCalendars: [CalendarSyncService.SystemCalendarInfo] = []
-    /// Today's read-only system calendar events (never persisted).
+    /// Today's system calendar events (never persisted in `records.json`).
     private(set) var systemTodayEvents: [HardEvent] = []
+    /// Hosted at `MainWorkbenchView` so compact cards disappearing on sync never tear down active sheets/dialogs.
+    var editingHardEvent: HardEvent?
+    var pendingDeleteHardEvent: HardEvent?
+    var pendingDeleteHardEventNotice: String?
+    /// Opt-in prompt when a new/moved event was written to an Apple calendar currently excluded from `selectedCalendarIDs`.
+    struct HiddenCalendarPrompt: Equatable, Identifiable, Sendable {
+        let id: String
+        let title: String
+    }
+    private(set) var hiddenWrittenCalendarPrompt: HiddenCalendarPrompt?
     /// "暂时展开其他事项" while the single-task wall is on (ephemeral, reset on each new focus).
     var isWallModeTemporarilyExpanded = false
     /// The running break is a 20-minute Power Nap.
@@ -153,6 +163,19 @@ final class LabForgeViewModel {
     /// Day key of the last completed / skipped shutdown ritual (mirrored to `UserDefaults`).
     private(set) var completedShutdownDateKey: String?
     var isShutdownSheetPresented = false
+
+    // MARK: Auto macOS Focus (Do Not Disturb via Apple Shortcuts)
+
+    private(set) var installedShortcuts: [String] = []
+    private(set) var hasLoadedShortcuts = false
+    private(set) var isRefreshingShortcuts = false
+    private(set) var isInstallingFocusShortcut: SystemFocusService.ShortcutKind?
+    private(set) var isTestingFocusShortcut: SystemFocusService.ShortcutKind?
+    /// LabForge turned system Focus on (mirrored to `UserDefaults` so a relaunch mid-session remembers it).
+    private(set) var isSystemFocusActiveByLabForge = false
+    /// Non-nil when an automatic OFF shortcut failed and needs user retry or dismissal (mirrored to `UserDefaults`).
+    private(set) var pendingSystemFocusCleanupOffShortcut: String?
+    private(set) var systemFocusLastError: String?
 
     // MARK: Non-observed internals
 
@@ -190,6 +213,15 @@ final class LabForgeViewModel {
     @ObservationIgnored private var calendarRequestTask: Task<Void, Never>?
     @ObservationIgnored private var isObservingCalendarChanges = false
     @ObservationIgnored private var shutdownReminderTask: Task<Void, Never>?
+    @ObservationIgnored private let systemFocusService = SystemFocusService()
+    @ObservationIgnored private var shortcutsRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var shortcutsInstallTask: Task<Void, Never>?
+    /// Set while `startFocus` swaps sessions in place so Focus never flashes off between blocks.
+    @ObservationIgnored private var suppressSystemFocusDeactivation = false
+    /// An ON request is in flight or applied; lets a quick start → stop still turn Focus off.
+    @ObservationIgnored private var systemFocusRequestedOn = false
+    /// Exact OFF shortcut paired when LabForge turned Focus on (persisted so settings edits/overwrites never lose it).
+    @ObservationIgnored private var claimedFocusOffShortcutName: String?
 
     var calendar: Calendar { .current }
 
@@ -228,13 +260,20 @@ final class LabForgeViewModel {
         self.dismissedFirstStepDateKey = defaults.string(forKey: Self.dismissedFirstStepKey)
         self.completedShutdownDateKey = defaults.string(forKey: Self.completedShutdownKey)
         self.lastActive = Self.loadLastActive(defaults)
+        let focusClaimed = defaults.bool(forKey: Self.systemFocusActivatedKey)
+        self.isSystemFocusActiveByLabForge = focusClaimed
+        self.systemFocusRequestedOn = focusClaimed
+        self.claimedFocusOffShortcutName = defaults.string(forKey: Self.systemFocusClaimedOffKey)
+        self.pendingSystemFocusCleanupOffShortcut = defaults.string(forKey: Self.systemFocusPendingCleanupOffKey)
 
         applyAppKitAppearance()
         installObservers()
+        // With no running session this turns off a Focus left on by a previous launch (even if auto-focus was disabled).
         reconcileFocusState()
         evaluateTimers(forceGuard: true)
         updateTicker()
         refreshServiceStatuses()
+        if data.settings.autoSystemFocusEnabled { refreshInstalledShortcuts() }
         if let startupMessage { show(startupMessage) }
     }
 
@@ -255,6 +294,13 @@ final class LabForgeViewModel {
         shutdownReminderTask = nil
         calendarService.shutdown()
         isObservingCalendarChanges = false
+        // A running session survives relaunch, so Focus is intentionally left as-is here.
+        shortcutsRefreshTask?.cancel()
+        shortcutsRefreshTask = nil
+        shortcutsInstallTask?.cancel()
+        shortcutsInstallTask = nil
+        isTestingFocusShortcut = nil
+        systemFocusService.shutdown()
         hotKeyService.shutdown()
         isGlobalShortcutRegistered = false
         isQuickCaptureShortcutRegistered = false
@@ -451,6 +497,9 @@ final class LabForgeViewModel {
                 self.restartTicker()
                 self.refreshServiceStatuses()
                 self.refreshCalendarSync()
+                if self.data.settings.autoSystemFocusEnabled || self.selectedTab == .settings {
+                    self.refreshInstalledShortcuts()
+                }
             }
         }))
         for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange] {
@@ -729,6 +778,8 @@ final class LabForgeViewModel {
             return TaskPlanningEngine.nextFocusTarget(for: t)
         }
         if isActive {
+            suppressSystemFocusDeactivation = true
+            defer { suppressSystemFocusDeactivation = false }
             guard endActiveSession(feedback: nil) else { return }
         }
         let focusSubstep = target?.substep
@@ -746,7 +797,11 @@ final class LabForgeViewModel {
                                  focusSubstepID: focusSubstep?.id)
         var candidate = data
         candidate.sessions.append(session)
-        guard saveSessionChange(candidate) else { return }
+        guard saveSessionChange(candidate) else {
+            // The previous session may already be closed; never leave Focus on with nothing running.
+            if !isActive { deactivateSystemFocusIfNeeded() }
+            return
+        }
         nextCategory = resolvedCategory
         focusSessionID = session.id
         activeFocusTaskID = task?.id
@@ -761,6 +816,7 @@ final class LabForgeViewModel {
         syncFocusGuard()
         playChime()
         celebration = CelebrationTrigger(kind: .checkIn)
+        if data.settings.autoSystemFocusEnabled { activateSystemFocusIfEnabled() }
         if let minutes = resolvedMode.minutes {
             if let step = focusSubstep, let title = task?.trimmedTitle, !title.isEmpty {
                 show("开始「\(title)」的「\(step.title)」· \(minutes) 分钟。只推这一轮。", .success)
@@ -887,6 +943,11 @@ final class LabForgeViewModel {
         focusCompletionPrompt = nil
         isWallModeTemporarilyExpanded = false
         syncFocusGuard()
+        // If auto Focus is disabled (e.g. disabled mid-session before a quit, or via backup overwrite),
+        // restore notifications immediately instead of waiting until the resumed session ends.
+        if !data.settings.autoSystemFocusEnabled, hasSystemFocusClaim {
+            deactivateSystemFocusIfNeeded(force: true)
+        }
     }
 
     /// Synchronizes runtime countdown / task focus state with the persisted `data.activeSession`
@@ -894,6 +955,11 @@ final class LabForgeViewModel {
     private func reconcileFocusState() {
         guard let active = data.activeSession else {
             clearFocusState()
+            // Single hook for every session-ending path (check-out, nap, shutdown ritual, auto-close,
+            // sleep recovery, editor, delete, import) so system Focus is never left on.
+            if !suppressSystemFocusDeactivation, hasSystemFocusClaim {
+                deactivateSystemFocusIfNeeded(force: true)
+            }
             return
         }
         let sessionChanged = focusSessionID != active.id
@@ -917,6 +983,11 @@ final class LabForgeViewModel {
             activeCountdownEnd = nil
         }
         syncFocusGuard()
+        // If auto Focus is disabled (e.g. disabled mid-session before a quit, or via backup overwrite),
+        // restore notifications immediately instead of waiting until the resumed session ends.
+        if !data.settings.autoSystemFocusEnabled, hasSystemFocusClaim {
+            deactivateSystemFocusIfNeeded(force: true)
+        }
     }
 
     // MARK: Gentle focus guard
@@ -1858,6 +1929,13 @@ final class LabForgeViewModel {
             refreshServiceStatuses()
             refreshCalendarSync()
             syncShutdownReminder(showFeedback: false)
+            if data.settings.autoSystemFocusEnabled {
+                refreshInstalledShortcuts()
+                if isActive && !hasSystemFocusClaim { activateSystemFocusIfEnabled() }
+            } else if hasSystemFocusClaim {
+                // Imported backup disabled auto Focus while an active session remains: restore notifications now.
+                deactivateSystemFocusIfNeeded(force: true)
+            }
             let summary = "已用备份覆盖，共 \(data.sessions.count) 条记录。"
             show(dockPolicyApplied ? summary : summary + " macOS 未能切换程序坞图标。", dockPolicyApplied ? .success : .error)
         } else {
@@ -1865,7 +1943,7 @@ final class LabForgeViewModel {
         }
     }
 
-    // MARK: v1.3 Apple Calendar (read-only) sync
+    // MARK: v1.3/v1.4 Apple Calendar (bidirectional) sync
 
     /// Re-reads the calendar authorization, today's system events and the calendar list.
     /// Starts observing calendar database changes while enabled & authorized; stops otherwise.
@@ -1884,11 +1962,12 @@ final class LabForgeViewModel {
         if calendars != systemCalendars { systemCalendars = calendars }
         let ids = data.settings.selectedCalendarIDs
         let events = calendarService.fetchEvents(for: now, calendarIDs: ids.isEmpty ? nil : Set(ids), calendar: calendar)
-            .map { e in
-                HardEvent(id: e.id, title: e.title, startTime: e.startTime, endTime: e.endTime, isAllDay: e.isAllDay,
-                          location: e.location, calendarTitle: e.calendarTitle, source: .systemCalendar)
-            }
+            .map(Self.hardEvent(from:))
         if events != systemTodayEvents { systemTodayEvents = events }
+        if let prompt = hiddenWrittenCalendarPrompt,
+           ids.isEmpty || ids.contains(prompt.id) || !calendars.contains(where: { $0.id == prompt.id }) {
+            hiddenWrittenCalendarPrompt = nil
+        }
         if !isObservingCalendarChanges {
             calendarService.startObservingChanges { [weak self] in
                 guard let self, !self.isShutDown else { return }
@@ -1898,6 +1977,14 @@ final class LabForgeViewModel {
             isObservingCalendarChanges = true
         }
         updateIdleClock()
+    }
+
+    static func hardEvent(from e: CalendarSyncService.SystemCalendarEvent) -> HardEvent {
+        HardEvent(id: e.id, title: e.title, startTime: e.startTime, endTime: e.endTime, isAllDay: e.isAllDay,
+                  location: e.location, calendarTitle: e.calendarTitle, source: .systemCalendar,
+                  externalEventID: e.externalEventID, calendarID: e.calendarID,
+                  isReadOnly: e.isReadOnly, isRecurring: e.isRecurring,
+                  isDetached: e.isDetached, occurrenceStartTime: e.occurrenceDate)
     }
 
     /// Saves the toggle; enabling requests read access and reverts the toggle when it is not granted.
@@ -1912,7 +1999,7 @@ final class LabForgeViewModel {
         }
         calendarRequestTask = Task { [weak self] in
             guard let self else { return }
-            let status = await self.calendarService.requestReadAccess()
+            let status = await self.calendarService.requestAccess()
             guard !Task.isCancelled, !self.isShutDown else { return }
             self.calendarRequestTask = nil
             self.calendarAccessStatus = status
@@ -1920,16 +2007,257 @@ final class LabForgeViewModel {
             if status == .authorized {
                 self.refreshCalendarSync()
                 let count = self.systemTodayEvents.count
-                self.show(count > 0 ? "已只读连接 Apple 日历 · 今日 \(count) 个固定日程。" : "已只读连接 Apple 日历 · 今天暂无固定日程。",
-                          .success)
+                let today = count > 0 ? "今日 \(count) 个固定日程" : "今天暂无固定日程"
+                let mode = self.writableSystemCalendars.isEmpty ? "（暂无可写日历，仅读取）" : "，可直接在这里增删改硬日程"
+                self.show("已双向连接 Apple 日历 · \(today)\(mode)。", .success)
             } else {
                 self.updateSettings { $0.calendarIntegrationEnabled = false }
                 self.refreshCalendarSync()
                 self.show(CalendarSyncService.description(for: status, enabled: true,
-                                                          calendarCount: self.data.settings.selectedCalendarIDs.count),
+                                                          calendarCount: self.data.settings.selectedCalendarIDs.count,
+                                                          writableCount: 0),
                           status == .unavailable ? .info : .error)
             }
         }
+    }
+
+    // MARK: v1.4 Hard schedule CRUD (manual + Apple Calendar write-back)
+
+    enum HardEventWriteDestination: Equatable, Hashable, Sendable {
+        case automatic
+        case calendar(id: String, title: String)
+        case localOnly
+    }
+
+    enum HardEventSaveResult: Equatable, Sendable {
+        case saved
+        case failed(String)
+        case conflict(message: String, latest: HardEvent)
+    }
+
+    enum HardEventDeleteResult: Equatable, Sendable {
+        case deleted
+        case failed(String)
+        case stale(message: String, latest: HardEvent)
+    }
+
+    /// Automatic Apple Calendar target resolved purely from cached `systemCalendars` (no EventKit call on render).
+    var resolvedWriteCalendar: CalendarSyncService.SystemCalendarInfo? {
+        guard canWriteToAppleCalendar else { return nil }
+        let preferred = data.settings.defaultWriteCalendarID
+        return CalendarSyncService.resolveWriteCalendar(
+            from: systemCalendars,
+            preferredID: preferred.isEmpty ? nil : preferred,
+            selectedIDs: data.settings.selectedCalendarIDs
+        )
+    }
+
+    /// Adds a hard event using an explicit destination intent. Explicit or automatic Apple Calendar
+    /// writes never silently downgrade to local storage or silently reroute to a different calendar.
+    @discardableResult
+    func addHardEvent(title: String, location: String = "",
+                      schedule: CalendarSyncService.ScheduleInput,
+                      destination: HardEventWriteDestination) -> HardEventSaveResult {
+        guard !isShutDown else { return .failed("应用正在关闭。") }
+        switch destination {
+        case .localOnly:
+            if let error = addManualHardEventResult(title: title, location: location, schedule: schedule) {
+                return .failed(error)
+            }
+            return .saved
+
+        case .automatic, .calendar:
+            guard calendarIntegrationEnabled && calendarAccessStatus == .authorized else {
+                let message = "Apple 日历同步未开启或已失去权限，草稿已保留；可切换为「仅保存在 LabForge」或前往设置重新授权。"
+                show(message, .error)
+                return .failed(message)
+            }
+            let target: CalendarSyncService.WriteTarget
+            switch destination {
+            case .automatic:
+                let preferred = data.settings.defaultWriteCalendarID
+                target = .automatic(preferredID: preferred.isEmpty ? nil : preferred,
+                                    selectedIDs: data.settings.selectedCalendarIDs)
+            case .calendar(let id, let calTitle):
+                target = .explicit(calendarID: id, calendarTitle: calTitle)
+            case .localOnly:
+                return .failed("内部状态错误。")
+            }
+            do {
+                let created = try calendarService.createEvent(
+                    title: title, location: location, schedule: schedule, target: target, calendar: calendar)
+                refreshCalendarSync()
+                updateIdleClock()
+                noteHiddenCalendarIfNeeded(calendarID: created.calendarID, calendarTitle: created.calendarTitle)
+                let where_ = created.calendarTitle.isEmpty ? "Apple 日历" : "Apple 日历「\(created.calendarTitle)」"
+                if hiddenWrittenCalendarPrompt?.id == created.calendarID {
+                    show("已添加到\(where_)（该日历暂未勾选读取，可在下方一键加入今日显示）。", .success)
+                } else {
+                    show("已添加到\(where_)。", .success)
+                }
+                return .saved
+            } catch {
+                refreshCalendarSync()
+                let message = error.localizedDescription
+                show(message, .error)
+                return .failed(message)
+            }
+        }
+    }
+
+    /// Edits a manual event, or patches user-modified fields of a writable Apple Calendar event.
+    /// `locateHint` is used solely to re-locate a rescheduled event on conflict overwrite without altering
+    /// which fields are treated as user-modified (always diffed strictly against `event`).
+    @discardableResult
+    func updateHardEvent(_ event: HardEvent, title: String, location: String,
+                         schedule: CalendarSyncService.ScheduleInput,
+                         targetCalendarID: String? = nil,
+                         span: CalendarSyncService.RecurrenceEditSpan = .thisEvent,
+                         locateHint: HardEvent? = nil,
+                         allowOverwriteExternalChanges: Bool = false) -> HardEventSaveResult {
+        guard !isShutDown else { return .failed("应用正在关闭。") }
+        switch event.source {
+        case .manual:
+            if let error = updateManualHardEventResult(id: event.id, title: title, location: location, schedule: schedule) {
+                return .failed(error)
+            }
+            return .saved
+
+        case .systemCalendar:
+            guard event.canEdit else {
+                let msg = CalendarSyncService.CalendarWriteError.readOnlyCalendar(event.calendarTitle).localizedDescription
+                show(msg, .error)
+                return .failed(msg)
+            }
+            let effectiveTarget = locateHint ?? event
+            do {
+                let updated = try calendarService.updateEvent(
+                    origin: CalendarSyncService.EventOrigin(from: event),
+                    locateHint: locateHint.map(CalendarSyncService.EventOrigin.init(from:)),
+                    title: title, location: location, schedule: schedule,
+                    targetCalendarID: effectiveTarget.canMoveCalendar ? targetCalendarID : nil,
+                    span: effectiveTarget.supportsFutureRecurrenceSpan ? span : .thisEvent,
+                    allowOverwriteExternalChanges: allowOverwriteExternalChanges,
+                    calendar: calendar)
+                refreshCalendarSync()
+                updateIdleClock()
+                if effectiveTarget.canMoveCalendar, let targetCalendarID, !targetCalendarID.isEmpty,
+                   targetCalendarID != effectiveTarget.calendarID {
+                    noteHiddenCalendarIfNeeded(calendarID: updated.calendarID, calendarTitle: updated.calendarTitle)
+                }
+                show(effectiveTarget.supportsFutureRecurrenceSpan && span == .futureEvents
+                     ? "已同步修改本次及以后的日程。" : "已同步修改到 Apple 日历。", .success)
+                return .saved
+            } catch let writeError as CalendarSyncService.CalendarWriteError {
+                refreshCalendarSync()
+                switch writeError {
+                case .externalConflict(let live), .staleEvent(let live):
+                    let latest = Self.hardEvent(from: live)
+                    let msg = writeError.localizedDescription
+                    return .conflict(message: msg, latest: latest)
+                default:
+                    let msg = writeError.localizedDescription
+                    show(msg, .error)
+                    return .failed(msg)
+                }
+            } catch {
+                refreshCalendarSync()
+                let msg = error.localizedDescription
+                show(msg, .error)
+                return .failed(msg)
+            }
+        }
+    }
+
+    /// Deletes a manual event, or deletes a writable Apple Calendar event after checking it wasn't externally altered.
+    @discardableResult
+    func deleteHardEvent(_ event: HardEvent,
+                         span: CalendarSyncService.RecurrenceEditSpan = .thisEvent) -> HardEventDeleteResult {
+        guard !isShutDown else { return .failed("应用正在关闭。") }
+        switch event.source {
+        case .manual:
+            guard data.manualEvents.contains(where: { $0.id == event.id }) else {
+                return .failed("找不到这条硬日程，可能已被删除。")
+            }
+            if let err = commitPlanningResult({ $0.manualEvents.removeAll { $0.id == event.id } }) {
+                show(err, .error)
+                return .failed(err)
+            }
+            updateIdleClock()
+            show("已删除这条硬日程。", .info)
+            return .deleted
+
+        case .systemCalendar:
+            guard event.canEdit else {
+                let msg = CalendarSyncService.CalendarWriteError.readOnlyCalendar(event.calendarTitle).localizedDescription
+                show(msg, .error)
+                return .failed(msg)
+            }
+            do {
+                try calendarService.deleteEvent(
+                    origin: CalendarSyncService.EventOrigin(from: event),
+                    span: event.supportsFutureRecurrenceSpan ? span : .thisEvent,
+                    calendar: calendar)
+                refreshCalendarSync()
+                updateIdleClock()
+                show(event.supportsFutureRecurrenceSpan && span == .futureEvents
+                     ? "已从 Apple 日历删除本次及以后的日程。" : "已从 Apple 日历删除。", .info)
+                return .deleted
+            } catch let writeError as CalendarSyncService.CalendarWriteError {
+                refreshCalendarSync()
+                switch writeError {
+                case .staleEvent(let live):
+                    let latest = Self.hardEvent(from: live)
+                    let msg = writeError.localizedDescription
+                    show(msg, .error)
+                    return .stale(message: msg, latest: latest)
+                default:
+                    let msg = writeError.localizedDescription
+                    show(msg, .error)
+                    return .failed(msg)
+                }
+            } catch {
+                refreshCalendarSync()
+                let msg = error.localizedDescription
+                show(msg, .error)
+                return .failed(msg)
+            }
+        }
+    }
+
+    /// Triggers a delete confirmation hosted at `MainWorkbenchView` (stable across card lifecycle changes).
+    func requestDeleteHardEvent(_ event: HardEvent, notice: String? = nil) {
+        pendingDeleteHardEventNotice = notice
+        pendingDeleteHardEvent = event
+    }
+
+    /// Opt-in: adds a recently written hidden calendar into `selectedCalendarIDs`, reporting any save failure.
+    func includeHiddenWrittenCalendar() {
+        guard let prompt = hiddenWrittenCalendarPrompt else { return }
+        let selected = data.settings.selectedCalendarIDs
+        guard !selected.isEmpty, !selected.contains(prompt.id) else {
+            hiddenWrittenCalendarPrompt = nil
+            return
+        }
+        guard updateSettings({ $0.selectedCalendarIDs = selected + [prompt.id] }) else {
+            // `updateSettings` already reports the persistence failure toast; keep the prompt visible.
+            return
+        }
+        hiddenWrittenCalendarPrompt = nil
+        refreshCalendarSync()
+        show("已将「\(prompt.title)」加入今日读取范围。", .success)
+    }
+
+    func dismissHiddenWrittenCalendarPrompt() {
+        hiddenWrittenCalendarPrompt = nil
+    }
+
+    private func noteHiddenCalendarIfNeeded(calendarID: String, calendarTitle: String) {
+        let id = calendarID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = data.settings.selectedCalendarIDs
+        guard !id.isEmpty, !selected.isEmpty, !selected.contains(id) else { return }
+        let name = calendarTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        hiddenWrittenCalendarPrompt = HiddenCalendarPrompt(id: id, title: name.isEmpty ? "该日历" : name)
     }
 
     // MARK: v1.3 Shutdown ritual (reminder & completion)
@@ -2247,5 +2575,279 @@ final class LabForgeViewModel {
 
     static func shortDate(_ date: Date) -> String {
         date.formatted(Date.FormatStyle(locale: Locale(identifier: "zh_CN")).month(.defaultDigits).day())
+    }
+}
+
+// MARK: - Auto macOS Focus (private service plumbing; UI-facing wrappers live in +SystemFocus.swift)
+
+extension LabForgeViewModel {
+    static let systemFocusActivatedKey = "LabForge.systemFocusActivatedByApp"
+    static let systemFocusClaimedOffKey = "LabForge.systemFocusClaimedOffShortcut"
+    static let systemFocusPendingCleanupOffKey = "LabForge.systemFocusPendingCleanupOff"
+
+    /// LabForge has turned Focus on, or has an ON request in flight.
+    private var hasSystemFocusClaim: Bool { isSystemFocusActiveByLabForge || systemFocusRequestedOn }
+
+    private func persistSystemFocusClaim(active: Bool, offShortcut: String?) {
+        let defaults = UserDefaults.standard
+        defaults.set(active, forKey: Self.systemFocusActivatedKey)
+        claimedFocusOffShortcutName = offShortcut
+        if let offShortcut, !offShortcut.isEmpty {
+            defaults.set(offShortcut, forKey: Self.systemFocusClaimedOffKey)
+        } else {
+            defaults.removeObject(forKey: Self.systemFocusClaimedOffKey)
+        }
+    }
+
+    private func setPendingSystemFocusCleanup(_ offShortcut: String?) {
+        let trimmed = offShortcut?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        pendingSystemFocusCleanupOffShortcut = normalized
+        let defaults = UserDefaults.standard
+        if let normalized {
+            defaults.set(normalized, forKey: Self.systemFocusPendingCleanupOffKey)
+        } else {
+            defaults.removeObject(forKey: Self.systemFocusPendingCleanupOffKey)
+        }
+    }
+
+    func clearSystemFocusLastError() {
+        systemFocusLastError = nil
+    }
+
+    /// Persists the toggle and applies it right away (turning Focus off when disabled mid-session).
+    func applyAutoSystemFocusEnabled(_ enabled: Bool) {
+        guard enabled != data.settings.autoSystemFocusEnabled,
+              updateSettings({ $0.autoSystemFocusEnabled = enabled }) else { return }
+        systemFocusLastError = nil
+        if enabled {
+            refreshInstalledShortcuts()
+            if isActive { activateSystemFocusIfEnabled() }
+            show("已开启：开始专注时自动打开系统勿扰，收工自动恢复。", .info)
+        } else if hasSystemFocusClaim {
+            deactivateSystemFocusIfNeeded(force: true)
+        }
+    }
+
+    func applyFocusShortcutName(_ name: String, kind: SystemFocusService.ShortcutKind) {
+        let changed: Bool
+        switch kind {
+        case .turnOn:
+            guard name != data.settings.focusOnShortcutName else { return }
+            changed = updateSettings { $0.focusOnShortcutName = name }
+        case .turnOff:
+            guard name != data.settings.focusOffShortcutName else { return }
+            changed = updateSettings { $0.focusOffShortcutName = name }
+        }
+        if changed { systemFocusLastError = nil }
+    }
+
+    func refreshInstalledShortcuts() {
+        guard !isShutDown, shortcutsRefreshTask == nil else { return }
+        isRefreshingShortcuts = true
+        let service = systemFocusService
+        shortcutsRefreshTask = Task { [weak self] in
+            let result = await service.fetchInstalledShortcuts()
+            guard let self, !Task.isCancelled else { return }
+            self.shortcutsRefreshTask = nil
+            self.isRefreshingShortcuts = false
+            self.hasLoadedShortcuts = true
+            switch result {
+            case let .success(names):
+                self.installedShortcuts = names
+                if self.systemFocusLastError != nil, self.isSystemFocusReady, self.pendingSystemFocusCleanupOffShortcut == nil {
+                    self.systemFocusLastError = nil
+                }
+            case let .failure(error):
+                self.systemFocusLastError = error.localizedDescription
+            }
+        }
+    }
+
+    func installSystemFocusShortcut(_ kind: SystemFocusService.ShortcutKind) {
+        guard !isShutDown, isInstallingFocusShortcut == nil else { return }
+        let name = kind == .turnOn ? data.settings.focusOnShortcutName : data.settings.focusOffShortcutName
+        isInstallingFocusShortcut = kind
+        let service = systemFocusService
+        shortcutsInstallTask = Task { [weak self] in
+            let result = await service.installShortcut(kind: kind, named: name)
+            guard let self, !Task.isCancelled else { return }
+            self.shortcutsInstallTask = nil
+            self.isInstallingFocusShortcut = nil
+            switch result {
+            case .success:
+                self.systemFocusLastError = nil
+                self.show("已在「快捷指令」打开，点一下「添加快捷指令」后切回 LabForge 即自动识别。", .info)
+            case let .failure(error):
+                self.systemFocusLastError = error.localizedDescription
+                self.show(error.localizedDescription, .error)
+            }
+        }
+    }
+
+    /// Runs the configured ON / OFF shortcut through the SAME serialized queue as automatic transitions,
+    /// so testing can never interleave out of order with session start / stop.
+    func testSystemFocusShortcut(_ kind: SystemFocusService.ShortcutKind) {
+        guard !isShutDown, isTestingFocusShortcut == nil else { return }
+        let name = kind == .turnOn ? data.settings.focusOnShortcutName : data.settings.focusOffShortcutName
+        let wasActiveAtStart = isActive
+        let wasAutoEnabledAtStart = data.settings.autoSystemFocusEnabled
+        let offAtStart = data.settings.focusOffShortcutName
+        isTestingFocusShortcut = kind
+        systemFocusService.runSerializedTest(on: kind == .turnOn, shortcutName: name) { [weak self] result, hasPendingAuto in
+            guard let self, !self.isShutDown else { return }
+            self.isTestingFocusShortcut = nil
+            switch result {
+            case .success:
+                self.systemFocusLastError = nil
+                if kind == .turnOff {
+                    self.systemFocusRequestedOn = false
+                    self.isSystemFocusActiveByLabForge = false
+                    self.persistSystemFocusClaim(active: false, offShortcut: nil)
+                    self.setPendingSystemFocusCleanup(nil)
+                    self.show("测试成功：勿扰已关闭。", .success)
+                } else if hasPendingAuto {
+                    // An automatic session transition was queued while testing ON and will run immediately next.
+                    self.show("测试成功：勿扰指令可正常运行（正在同步当前专注状态）。", .success)
+                } else if self.isActive && self.data.settings.autoSystemFocusEnabled {
+                    self.systemFocusRequestedOn = true
+                    self.isSystemFocusActiveByLabForge = true
+                    self.persistSystemFocusClaim(active: true, offShortcut: self.data.settings.focusOffShortcutName)
+                    self.setPendingSystemFocusCleanup(nil)
+                    self.show("测试成功：勿扰已开启，本次收工时会自动关闭。", .success)
+                } else if (wasActiveAtStart && !self.isActive) || (wasAutoEnabledAtStart && !self.data.settings.autoSystemFocusEnabled) {
+                    // Session ended or auto Focus was disabled while the manual ON test was running — restore off.
+                    self.deactivateSystemFocusIfNeeded(force: true, overrideOffShortcut: offAtStart)
+                    self.show("测试成功；由于专注已结束或自动开关已关闭，正在自动恢复勿扰。", .info)
+                } else {
+                    self.show("测试成功：勿扰已开启。可再测试「关闭」指令恢复。", .success)
+                }
+            case let .failure(error):
+                self.systemFocusLastError = error.localizedDescription
+                self.show(error.localizedDescription, .error)
+                if case .shortcutNotInstalled = error { self.refreshInstalledShortcuts() }
+            }
+        }
+    }
+
+    func retryPendingSystemFocusCleanup() {
+        guard let pending = pendingSystemFocusCleanupOffShortcut else { return }
+        systemFocusLastError = nil
+        deactivateSystemFocusIfNeeded(force: true, overrideOffShortcut: pending)
+    }
+
+    func dismissPendingSystemFocusCleanup() {
+        setPendingSystemFocusCleanup(nil)
+        systemFocusLastError = nil
+    }
+
+    func openShortcutsApp() {
+        systemFocusService.openShortcutsApp()
+    }
+
+    func activateSystemFocusIfEnabled() {
+        guard !isShutDown, data.settings.autoSystemFocusEnabled, SystemFocusService.isAvailable, isActive else { return }
+        let onName = data.settings.focusOnShortcutName
+        let offName = data.settings.focusOffShortcutName
+        let hadPriorClaim = hasSystemFocusClaim
+        systemFocusRequestedOn = true
+        // When Focus is NOT yet claimed, persist the claim up front so a quit mid-ON can restore it on relaunch.
+        // When a claim already exists (e.g. switching sessions in place), keep the proven `claimedFocusOffShortcutName`
+        // persisted until the new pair succeeds so a rejected replacement never strands Focus on.
+        if !hadPriorClaim {
+            persistSystemFocusClaim(active: true, offShortcut: offName)
+        }
+        systemFocusService.requestState(on: true, shortcutName: onName, companionOffShortcutName: offName) { [weak self] on, result, isLatest in
+            self?.handleSystemFocusResult(on: on, offShortcutUsed: offName, result: result, isLatest: isLatest)
+        }
+    }
+
+    /// Turns Focus off if LabForge turned it on (or when retrying a pending cleanup).
+    /// Always uses the exact OFF shortcut paired when Focus was activated so settings edits or backup
+    /// overwrites cannot strand Do Not Disturb on.
+    func deactivateSystemFocusIfNeeded(force: Bool = false, overrideOffShortcut: String? = nil) {
+        guard !isShutDown, force || hasSystemFocusClaim else { return }
+        let offName = overrideOffShortcut ?? claimedFocusOffShortcutName ?? data.settings.focusOffShortcutName
+        guard SystemFocusService.isAvailable else {
+            systemFocusRequestedOn = false
+            isSystemFocusActiveByLabForge = false
+            persistSystemFocusClaim(active: false, offShortcut: nil)
+            setPendingSystemFocusCleanup(offName)
+            return
+        }
+        systemFocusRequestedOn = false
+        isSystemFocusActiveByLabForge = false
+        // Keep the persisted claim in UserDefaults until OFF actually succeeds (if the app quits mid-OFF,
+        // next launch will still restore notifications cleanly).
+        persistSystemFocusClaim(active: true, offShortcut: offName)
+        systemFocusService.requestState(on: false, shortcutName: offName) { [weak self] on, result, isLatest in
+            self?.handleSystemFocusResult(on: on, offShortcutUsed: offName, result: result, isLatest: isLatest)
+        }
+    }
+
+    private func handleSystemFocusResult(on: Bool, offShortcutUsed: String,
+                                         result: Result<Void, SystemFocusService.SystemFocusError>,
+                                         isLatest: Bool) {
+        guard !isShutDown else { return }
+        // Even if a newer automatic request is queued behind this one, record real Focus activation /
+        // deactivation so a subsequent rejected replacement ON can never forget that Focus is already ON.
+        if !isLatest {
+            switch (on, result) {
+            case (true, .success):
+                isSystemFocusActiveByLabForge = true
+                persistSystemFocusClaim(active: true, offShortcut: offShortcutUsed)
+            case (false, .success):
+                isSystemFocusActiveByLabForge = false
+                persistSystemFocusClaim(active: false, offShortcut: nil)
+            default:
+                break
+            }
+            return
+        }
+        switch (on, result) {
+        case (true, .success):
+            isSystemFocusActiveByLabForge = true
+            persistSystemFocusClaim(active: true, offShortcut: offShortcutUsed)
+            setPendingSystemFocusCleanup(nil)
+            if systemFocusLastError != nil { systemFocusLastError = nil }
+        case (false, .success):
+            systemFocusRequestedOn = false
+            isSystemFocusActiveByLabForge = false
+            persistSystemFocusClaim(active: false, offShortcut: nil)
+            setPendingSystemFocusCleanup(nil)
+            if systemFocusLastError != nil { systemFocusLastError = nil }
+        case let (true, .failure(error)):
+            if isSystemFocusActiveByLabForge && isActive {
+                // Focus was already ON from the prior session; retain its verified OFF shortcut so ending
+                // the current session still cleanly restores notifications.
+                systemFocusRequestedOn = true
+                persistSystemFocusClaim(active: true, offShortcut: claimedFocusOffShortcutName)
+            } else if isSystemFocusActiveByLabForge && !isActive {
+                // Focus was turned on earlier, session is now idle: clean it up with the verified OFF shortcut.
+                deactivateSystemFocusIfNeeded(force: true)
+            } else {
+                systemFocusRequestedOn = false
+                isSystemFocusActiveByLabForge = false
+                persistSystemFocusClaim(active: false, offShortcut: nil)
+            }
+            systemFocusLastError = error.localizedDescription
+            show("未能开启系统勿扰：\(error.localizedDescription)", .error)
+            switch error {
+            case .shortcutNotInstalled, .companionOffShortcutMissing:
+                refreshInstalledShortcuts()
+            default:
+                break
+            }
+        case let (false, .failure(error)):
+            // Clear the active session claim so subsequent commits do not spam retries,
+            // while persisting `pendingSystemFocusCleanupOffShortcut` so Settings offers a 1-click retry.
+            systemFocusRequestedOn = false
+            isSystemFocusActiveByLabForge = false
+            persistSystemFocusClaim(active: false, offShortcut: nil)
+            setPendingSystemFocusCleanup(offShortcutUsed)
+            systemFocusLastError = error.localizedDescription
+            show("未能自动关闭系统专注模式：\(error.localizedDescription)，请在控制中心关闭或到设置中重试", .error)
+            if case .shortcutNotInstalled = error { refreshInstalledShortcuts() }
+        }
     }
 }

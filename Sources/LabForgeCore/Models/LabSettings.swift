@@ -62,6 +62,9 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
     public static let availableSoundNames: [String] = ["Glass", "Hero", "Pop", "Tink", "Submarine", "Purr"]
     public static let defaultSoundName = "Glass"
     public static let defaultResearcherName = "研究者"
+    /// Apple Shortcuts that LabForge can generate to turn macOS Do Not Disturb on / off.
+    public static let defaultFocusOnShortcutName = "LabForge 开启勿扰"
+    public static let defaultFocusOffShortcutName = "LabForge 关闭勿扰"
 
     public var appearanceMode: AppearanceMode
     /// Daily target in hours, always clamped to `0.5...16.0`.
@@ -142,6 +145,14 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
             if cleaned != selectedCalendarIDs { selectedCalendarIDs = cleaned }
         }
     }
+    /// Apple Calendar that new hard events are written to; `""` = automatic (system default calendar).
+    /// Always trimmed.
+    public var defaultWriteCalendarID: String = "" {
+        didSet {
+            let trimmed = defaultWriteCalendarID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed != defaultWriteCalendarID { defaultWriteCalendarID = trimmed }
+        }
+    }
     /// During focus, show only the single current task ("四堵墙").
     public var singleTaskWallModeEnabled: Bool = true
     /// Offer the evening shutdown ritual at `shutdownHour:shutdownMinute`.
@@ -153,6 +164,25 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
     /// 0...59
     public var shutdownMinute: Int = 30 {
         didSet { shutdownMinute = Self.clamp(shutdownMinute, 0...59) }
+    }
+
+    // MARK: v1.4 auto macOS Focus (Do Not Disturb via Apple Shortcuts)
+
+    /// Run the "on" shortcut when focus starts and the "off" shortcut when it ends.
+    public var autoSystemFocusEnabled: Bool = false
+    /// Shortcut run when focus starts. Trimmed; blank falls back to `defaultFocusOnShortcutName`.
+    public var focusOnShortcutName: String = LabSettings.defaultFocusOnShortcutName {
+        didSet {
+            let cleaned = Self.cleanedShortcutName(focusOnShortcutName, fallback: Self.defaultFocusOnShortcutName)
+            if cleaned != focusOnShortcutName { focusOnShortcutName = cleaned }
+        }
+    }
+    /// Shortcut run when focus ends. Trimmed; blank falls back to `defaultFocusOffShortcutName`.
+    public var focusOffShortcutName: String = LabSettings.defaultFocusOffShortcutName {
+        didSet {
+            let cleaned = Self.cleanedShortcutName(focusOffShortcutName, fallback: Self.defaultFocusOffShortcutName)
+            if cleaned != focusOffShortcutName { focusOffShortcutName = cleaned }
+        }
     }
 
     public init(
@@ -186,7 +216,11 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         singleTaskWallModeEnabled: Bool = true,
         shutdownEnabled: Bool = false,
         shutdownHour: Int = 22,
-        shutdownMinute: Int = 30
+        shutdownMinute: Int = 30,
+        defaultWriteCalendarID: String = "",
+        autoSystemFocusEnabled: Bool = false,
+        focusOnShortcutName: String = LabSettings.defaultFocusOnShortcutName,
+        focusOffShortcutName: String = LabSettings.defaultFocusOffShortcutName
     ) {
         self.appearanceMode = appearanceMode
         self.dailyTargetHours = Self.clampTarget(dailyTargetHours)
@@ -219,6 +253,10 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         self.shutdownEnabled = shutdownEnabled
         self.shutdownHour = Self.clamp(shutdownHour, 0...23)
         self.shutdownMinute = Self.clamp(shutdownMinute, 0...59)
+        self.defaultWriteCalendarID = defaultWriteCalendarID.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.autoSystemFocusEnabled = autoSystemFocusEnabled
+        self.focusOnShortcutName = Self.cleanedShortcutName(focusOnShortcutName, fallback: Self.defaultFocusOnShortcutName)
+        self.focusOffShortcutName = Self.cleanedShortcutName(focusOffShortcutName, fallback: Self.defaultFocusOffShortcutName)
     }
 
     /// Daily target expressed in seconds.
@@ -256,6 +294,8 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         case autoStopUnattendedEnabled, maxSessionHours
         case calendarIntegrationEnabled, selectedCalendarIDs, singleTaskWallModeEnabled
         case shutdownEnabled, shutdownHour, shutdownMinute
+        case defaultWriteCalendarID
+        case autoSystemFocusEnabled, focusOnShortcutName, focusOffShortcutName
     }
 
     public init(from decoder: Decoder) throws {
@@ -295,7 +335,11 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
             singleTaskWallModeEnabled: value(Bool.self, .singleTaskWallModeEnabled, defaults.singleTaskWallModeEnabled),
             shutdownEnabled: value(Bool.self, .shutdownEnabled, defaults.shutdownEnabled),
             shutdownHour: value(Int.self, .shutdownHour, defaults.shutdownHour),
-            shutdownMinute: value(Int.self, .shutdownMinute, defaults.shutdownMinute)
+            shutdownMinute: value(Int.self, .shutdownMinute, defaults.shutdownMinute),
+            defaultWriteCalendarID: value(String.self, .defaultWriteCalendarID, defaults.defaultWriteCalendarID),
+            autoSystemFocusEnabled: value(Bool.self, .autoSystemFocusEnabled, defaults.autoSystemFocusEnabled),
+            focusOnShortcutName: value(String.self, .focusOnShortcutName, defaults.focusOnShortcutName),
+            focusOffShortcutName: value(String.self, .focusOffShortcutName, defaults.focusOffShortcutName)
         )
     }
 
@@ -332,6 +376,10 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         try c.encode(shutdownEnabled, forKey: .shutdownEnabled)
         try c.encode(shutdownHour, forKey: .shutdownHour)
         try c.encode(shutdownMinute, forKey: .shutdownMinute)
+        try c.encode(defaultWriteCalendarID, forKey: .defaultWriteCalendarID)
+        try c.encode(autoSystemFocusEnabled, forKey: .autoSystemFocusEnabled)
+        try c.encode(focusOnShortcutName, forKey: .focusOnShortcutName)
+        try c.encode(focusOffShortcutName, forKey: .focusOffShortcutName)
     }
 
     static func clampTarget(_ value: Double) -> Double {
@@ -358,6 +406,12 @@ public struct LabSettings: Codable, Sendable, Equatable, Hashable {
         var seen = Set<String>()
         return ids.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    /// Trimmed shortcut name, or `fallback` when blank.
+    static func cleanedShortcutName(_ name: String, fallback: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
     }
 
     static func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Int {

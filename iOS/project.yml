@@ -13,10 +13,11 @@ packages:
     path: ..
 
 targets:
-  LabForge:
+  LabForgeIOS:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
+    scheme: {}
     sources:
       - path: Sources
       - path: Resources/Assets.xcassets

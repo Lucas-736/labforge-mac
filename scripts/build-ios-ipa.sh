@@ -58,7 +58,7 @@ xcodegen generate --spec iOS/project.yml --project iOS
 # 4. Build (unsigned)
 echo "==> Building Release for iphoneos"
 xcodebuild -project "$PROJECT" \
-    -scheme LabForge \
+    -scheme LabForgeIOS \
     -configuration Release \
     -sdk iphoneos \
     -destination 'generic/platform=iOS' \

@@ -9,6 +9,9 @@
 //   swift scripts/generate-icon.swift [output.icns] [--preview /path/to/preview.png]
 //
 //   output.icns    Path of the .icns to write (default: dist/AppIcon.icns)
+//   --ios-png      Also write a full-bleed, opaque (no alpha) 1024x1024 iOS
+//                  AppIcon PNG (no margin/shadow/mask; iOS applies its squircle).
+//   --ios-only     Skip .icns generation (use with --ios-png).
 //   --preview      Also save the 1024x1024 PNG master to the given path.
 //
 // Design: strictly follows the Claude Editorial Design System (DESIGN.md) —
@@ -20,6 +23,7 @@
 
 import AppKit
 import CoreGraphics
+import ImageIO
 import Foundation
 
 // MARK: - CLI
@@ -28,6 +32,8 @@ let arguments = CommandLine.arguments
 
 var outputPath = "dist/AppIcon.icns"
 var previewPath: String? = nil
+var iosPNGPath: String? = nil
+var iosOnly = false
 
 var index = 1
 while index < arguments.count {
@@ -40,8 +46,17 @@ while index < arguments.count {
             exit(2)
         }
         previewPath = arguments[index]
+    case "--ios-png":
+        index += 1
+        guard index < arguments.count else {
+            filePrint("--ios-png requires a path argument")
+            exit(2)
+        }
+        iosPNGPath = arguments[index]
+    case "--ios-only":
+        iosOnly = true
     case "--help", "-h":
-        print("Usage: generate-icon.swift [output.icns] [--preview /path/to/preview.png]")
+        print("Usage: generate-icon.swift [output.icns] [--preview /path/to/preview.png] [--ios-png /path/to/AppIcon-1024.png] [--ios-only]")
         exit(0)
     default:
         if arg.hasPrefix("--") {
@@ -218,6 +233,55 @@ func sparkPath(center: CGPoint, lengths: [CGFloat], halfWidth: CGFloat) -> CGPat
     return path
 }
 
+// MARK: - iOS full-bleed master (opaque RGB, no alpha)
+
+func writeIOSIcon(to path: String) throws {
+    let size = 1024
+    guard let context = CGContext(data: nil,
+                                  width: size,
+                                  height: size,
+                                  bitsPerComponent: 8,
+                                  bytesPerRow: 0,
+                                  space: Palette.space,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+        throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "failed to allocate iOS bitmap"])
+    }
+    context.interpolationQuality = .high
+    context.setShouldAntialias(true)
+
+    if let gradient = CGGradient(colorsSpace: Palette.space,
+                                 colors: [Palette.canvasTop, Palette.canvasBottom] as CFArray,
+                                 locations: [0, 1]) {
+        context.drawLinearGradient(gradient,
+                                   start: CGPoint(x: 512, y: 1024),
+                                   end: CGPoint(x: 512, y: 0),
+                                   options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+    }
+    // Emblem scaled ~1.16x around the canvas center.
+    context.translateBy(x: 512, y: 512)
+    context.scaleBy(x: 1.16, y: 1.16)
+    context.translateBy(x: -512, y: -512)
+    drawEmblem(context: context)
+
+    guard let cgImage = context.makeImage() else {
+        throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "failed to render iOS icon"])
+    }
+    let png = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil) else {
+        throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "failed to encode iOS PNG"])
+    }
+    CGImageDestinationAddImage(dest, cgImage, nil)
+    guard CGImageDestinationFinalize(dest) else {
+        throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "failed to encode iOS PNG"])
+    }
+    let dir = (path as NSString).deletingLastPathComponent
+    if !dir.isEmpty {
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    }
+    try (png as Data).write(to: URL(fileURLWithPath: path), options: .atomic)
+    print("iOS icon written: \(path) (1024x1024, opaque, full-bleed)")
+}
+
 // MARK: - PNG export
 
 func writePNG(from image: NSImage, to path: String, pixelSize: Int) -> Bool {
@@ -310,7 +374,15 @@ func generateIcon(outputPath: String, previewPath: String?) throws {
 }
 
 do {
-    try generateIcon(outputPath: outputPath, previewPath: previewPath)
+    if !iosOnly {
+        try generateIcon(outputPath: outputPath, previewPath: previewPath)
+    } else if iosPNGPath == nil {
+        filePrint("--ios-only requires --ios-png <path>")
+        exit(2)
+    }
+    if let iosPNGPath {
+        try writeIOSIcon(to: iosPNGPath)
+    }
 } catch {
     filePrint(error.localizedDescription)
     exit(1)

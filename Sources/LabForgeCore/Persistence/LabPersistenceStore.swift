@@ -308,9 +308,20 @@ public struct LabPersistenceStore: Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .custom { date, enc in
             var c = enc.singleValueContainer()
-            try c.encode(date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+            try c.encode(iso8601String(date))
         }
         return encoder
+    }
+
+    /// ISO 8601 UTC with milliseconds, rounded to the nearest millisecond so that decoding and
+    /// re-encoding is stable (formatting the raw `Double` can truncate e.g. `.124` to `.123`).
+    static func iso8601String(_ date: Date) -> String {
+        let totalMillis = (date.timeIntervalSince1970 * 1000).rounded()
+        let seconds = (totalMillis / 1000).rounded(.down)
+        let millis = Int(totalMillis - seconds * 1000)
+        let base = Date(timeIntervalSince1970: seconds).formatted(Date.ISO8601FormatStyle())
+        guard base.hasSuffix("Z") else { return date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)) }
+        return base.dropLast() + "." + String(format: "%03d", millis) + "Z"
     }
 
     static func makeDecoder() -> JSONDecoder {

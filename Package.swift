@@ -27,7 +27,7 @@ let cltTestingLinkerSettings: [LinkerSetting] = hasCLTTesting
 
 let package = Package(
     name: "LabForge",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "LabForgeCore", targets: ["LabForgeCore"]),
         .executable(name: "LabForge", targets: ["LabForge"]),

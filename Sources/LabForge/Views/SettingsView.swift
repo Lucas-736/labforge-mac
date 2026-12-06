@@ -20,6 +20,7 @@ struct SettingsView: View {
                 FocusGuardAndCaptureSection()
                 CalendarWallShutdownSection()
                 LaunchAtLoginSection()
+                CloudSyncSection()
                 DataSection()
                 AboutSection()
             }
@@ -451,6 +452,260 @@ private struct LaunchAtLoginSection: View {
     }
 }
 
+// MARK: - iCloud Drive sync
+
+private struct CloudSyncSection: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ClaudeCardHeader(title: "iCloud Drive 双端同步",
+                             subtitle: "与 iPhone 原生版通过 iCloud 云盘共享文件夹自动互通（0 元免开发者账号，支持离线冲突合并）") {
+                if viewModel.isSyncEnabled { SyncStatusPill(status: viewModel.syncStatus, now: viewModel.now) }
+            }
+            if viewModel.isSyncEnabled {
+                enabledContent
+            } else {
+                disabledContent
+            }
+            SyncScopeCallout()
+        }
+        .claudeCard(.canvas)
+    }
+
+    @ViewBuilder private var disabledContent: some View {
+        if viewModel.isICloudDriveAvailable {
+            ClaudeFlowLayout(spacing: 10, lineSpacing: 10) {
+                Button { viewModel.enableDefaultICloudDriveSync() } label: {
+                    Label("一键开启 iCloud 云盘同步", systemImage: "icloud")
+                }
+                .buttonStyle(ClaudePrimaryButtonStyle())
+                Button { viewModel.chooseCustomSyncFolder() } label: {
+                    Label("选择自定义同步文件夹…", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(ClaudeSecondaryButtonStyle())
+            }
+            Text("将在「iCloud 云盘 / LabForge」中保存每台设备各自的同步快照，不会改动本机原始数据文件。")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.mutedSoft)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            StatusBanner(text: "未检测到 iCloud 云盘。可在「系统设置 → Apple 账户 → iCloud」中打开 iCloud 云盘，或选择任意一个 iPhone 版也能访问的文件夹。",
+                         tone: .neutral)
+            Button { viewModel.chooseCustomSyncFolder() } label: {
+                Label("选择同步文件夹…", systemImage: "folder.badge.plus")
+            }
+            .buttonStyle(ClaudeSecondaryButtonStyle())
+        }
+    }
+
+    @ViewBuilder private var enabledContent: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "icloud")
+                .foregroundStyle(ClaudePalette.primary)
+            Text(viewModel.syncFolderPath)
+                .font(.system(size: 12.5, design: .monospaced))
+                .foregroundStyle(ClaudePalette.body)
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer()
+            Text("本机 · \(viewModel.localDeviceName)")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.muted)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+        .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+
+        if let error = viewModel.syncLastError {
+            SyncErrorBanner(text: error)
+        }
+
+        SyncPeersList()
+
+        if viewModel.syncSkippedCorruptFiles > 0 {
+            Text("有 \(viewModel.syncSkippedCorruptFiles) 份设备文件暂时无法读取，已跳过，不影响本机数据。")
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.mutedSoft)
+        }
+
+        ClaudeFlowLayout(spacing: 10, lineSpacing: 10) {
+            Button { viewModel.syncNow() } label: { Label("立即同步", systemImage: "arrow.triangle.2.circlepath") }
+                .buttonStyle(ClaudePrimaryButtonStyle())
+                .disabled(viewModel.syncStatus == .syncing)
+            Button { viewModel.revealSyncFolderInFinder() } label: { Label("在访达中显示", systemImage: "folder") }
+                .buttonStyle(ClaudeSecondaryButtonStyle())
+            Button { viewModel.chooseCustomSyncFolder() } label: { Label("更换文件夹", systemImage: "arrow.left.arrow.right") }
+                .buttonStyle(ClaudeSecondaryButtonStyle())
+            Button { viewModel.disableSync() } label: { Label("关闭同步", systemImage: "icloud.slash") }
+                .buttonStyle(ClaudeSecondaryButtonStyle())
+        }
+    }
+}
+
+private struct SyncStatusPill: View {
+    let status: LabForgeViewModel.FolderSyncStatus
+    let now: Date
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(text)
+                .font(ClaudeTypography.caption)
+                .monospacedDigit()
+                .foregroundStyle(ClaudePalette.ink)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Capsule().fill(ClaudePalette.surfaceCard))
+        .overlay(Capsule().strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+        .fixedSize()
+    }
+
+    private var text: String {
+        switch status {
+        case .disabled: return "未开启"
+        case .idle: return "等待同步"
+        case .syncing: return "同步中…"
+        case .downloading: return "正在等待 iCloud 下载…"
+        case .synced(let date): return "已同步 · \(SyncTimeText.relative(date, now: now))"
+        case .error: return "同步出错"
+        }
+    }
+
+    private var color: Color {
+        switch status {
+        case .disabled, .idle: return ClaudePalette.mutedSoft
+        case .syncing, .downloading: return ClaudePalette.accentAmber
+        case .synced: return ClaudePalette.success
+        case .error: return ClaudePalette.error
+        }
+    }
+}
+
+@MainActor
+private enum SyncTimeText {
+    static func relative(_ date: Date, now: Date) -> String {
+        let age = now.timeIntervalSince(date)
+        if age < 60 { return "刚刚" }
+        if age < 3600 { return "\(Int(age / 60)) 分钟前" }
+        let time = LabForgeViewModel.timeString(date)
+        if Calendar.current.isDate(date, inSameDayAs: now) { return "今天 \(time)" }
+        return "\(LabForgeViewModel.shortDate(date)) \(time)"
+    }
+}
+
+private struct SyncPeersList: View {
+    @Environment(LabForgeViewModel.self) private var viewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("已连接设备")
+                .font(ClaudeTypography.titleSM)
+                .foregroundStyle(ClaudePalette.ink)
+            let peers = viewModel.syncPeers
+            VStack(alignment: .leading, spacing: 0) {
+                if peers.isEmpty {
+                    HStack(spacing: 10) {
+                        Image(systemName: "iphone.radiowaves.left.and.right")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(ClaudePalette.mutedSoft)
+                            .frame(width: 22)
+                        Text("尚未检测到其他设备 · 在 iPhone 版设置中选择同一个 LabForge 文件夹即可互通")
+                            .font(ClaudeTypography.bodySM)
+                            .foregroundStyle(ClaudePalette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 10)
+                } else {
+                    ForEach(Array(peers.enumerated()), id: \.element.id) { index, peer in
+                        if index > 0 { ClaudeDivider(color: ClaudePalette.hairlineSoft) }
+                        HStack(spacing: 10) {
+                            Image(systemName: peer.device.platform == .iOS ? "iphone" : "desktopcomputer")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(ClaudePalette.primary)
+                                .frame(width: 22)
+                            Text(peer.device.deviceName.isEmpty ? "未命名设备" : peer.device.deviceName)
+                                .font(ClaudeTypography.bodySM)
+                                .foregroundStyle(ClaudePalette.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text("\(SyncTimeText.relative(peer.lastExportedAt, now: viewModel.now))更新")
+                                .font(ClaudeTypography.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(ClaudePalette.mutedSoft)
+                        }
+                        .padding(.vertical, 9)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+            .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).strokeBorder(ClaudePalette.hairline, lineWidth: 1))
+        }
+    }
+}
+
+private struct SyncScopeCallout: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            scopeRow(icon: "arrow.triangle.2.circlepath", tint: ClaudePalette.primary, title: "双端同步",
+                     detail: "专注记录、任务规划与四象限、闪念、复盘、手动硬日程、ICS 课表、研究者档案与目标")
+            scopeRow(icon: "lock", tint: ClaudePalette.muted, title: "仅本机",
+                     detail: "外观、菜单栏、快捷键、本机系统日历 ID、开机自启")
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.surfaceSoft))
+        .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).strokeBorder(ClaudePalette.hairlineSoft, lineWidth: 1))
+    }
+
+    private func scopeRow(icon: String, tint: Color, title: String, detail: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: 14)
+            Text(title)
+                .font(ClaudeTypography.caption)
+                .foregroundStyle(ClaudePalette.ink)
+                .fixedSize()
+            Text(detail)
+                .font(ClaudeTypography.bodySM)
+                .foregroundStyle(ClaudePalette.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct SyncErrorBanner: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(ClaudePalette.error)
+                .padding(.top, 1)
+            Text(text)
+                .font(ClaudeTypography.bodySM)
+                .foregroundStyle(ClaudePalette.body)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).fill(ClaudePalette.error.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: ClaudeRadius.md, style: .continuous).strokeBorder(ClaudePalette.error.opacity(0.35), lineWidth: 1))
+    }
+}
+
 // MARK: - Data
 
 private struct DataSection: View {
@@ -458,7 +713,7 @@ private struct DataSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ClaudeCardHeader(title: "数据备份与恢复", subtitle: "所有记录只保存在本机，JSON 格式（含已配置的 ICS 订阅链接），原子写入；CSV 便于在 Excel / Numbers 中分析。")
+            ClaudeCardHeader(title: "数据备份与恢复", subtitle: "默认仅保存在本机（开启双端同步后，会在你选定的 iCloud 云盘文件夹写入共享副本），JSON 格式原子写入；CSV 便于在 Excel / Numbers 中分析。")
             HStack(spacing: 10) {
                 Image(systemName: "doc.text")
                     .foregroundStyle(ClaudePalette.primary)

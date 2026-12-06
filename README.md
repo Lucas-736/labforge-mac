@@ -112,6 +112,21 @@ Artifacts land in `dist/`:
 4. Zips the app (`dist/LabForge-app.zip`) and uploads both artifacts via `actions/upload-artifact@v4`
 5. On `v*` tags, attaches `dist/LabForge.dmg` + `dist/LabForge-app.zip` to the GitHub Release (`softprops/action-gh-release@v2`)
 
+## iOS 原生版与双端同步 📱
+
+### iOS 原生版（0 元免开发者账号安装：SideStore / AltStore）
+
+1. 从 GitHub Actions Artifacts（`LabForge-iOS-ipa`）或 GitHub Releases 下载 `LabForge-iOS.ipa`；也可在装有完整 Xcode 和 XcodeGen（`brew install xcodegen`）的 Mac 上运行 `./scripts/build-ios-ipa.sh`，产物在 `dist/LabForge-iOS.ipa`（未签名）。
+2. 使用 **SideStore**（推荐，支持 Wi-Fi 下自动续签）或 **AltStore / Sideloadly**，用免费个人 Apple ID 重签并安装到 iPhone。
+
+说明：仓库不提交任何 `.xcodeproj`，iOS 工程由 [`iOS/project.yml`](./iOS/project.yml)（XcodeGen）在构建时生成；macOS 版仍是纯 SwiftPM。应用不使用 iCloud 容器、推送等付费专属 entitlement，因此免费账号即可安装。CI 见 [`.github/workflows/build-ios.yml`](./.github/workflows/build-ios.yml)。
+
+### macOS ↔ iPhone 双端自动同步（iCloud Drive 共享文件夹）
+
+1. **Mac 端**：打开「设置 → iCloud Drive 双端同步」→ 一键开启（默认创建 `iCloud 云盘 / LabForge` 文件夹）。
+2. **iPhone 端**：打开「设置 → iCloud Drive 双端同步」→ 选择 `iCloud 云盘` 中的同一个 `LabForge` 文件夹并点击「打开」。
+3. **同步原理**：每台设备只写入自己独立的 `devices/<deviceID>.json`，避免单文件冲突；删除记录带 Tombstone（墓碑标记）防止“复活”；设备专属设置互不覆盖；完全离线优先，0 元、无需服务器。
+
 ## Design System Attribution 🎨
 
 The interface, heatmap, report card and app icon strictly follow the **Claude Editorial Design System** captured in [`DESIGN.md`](./DESIGN.md), extracted from the [VoltAgent/awesome-design-md](https://github.com/VoltAgent/awesome-design-md) collection. Warm cream `#FAF9F5` canvas, terracotta coral `#CC785C` / active `#A9583E` accents, ink `#141413` text, hairline `#E6DFD8` borders — deliberately warm and humanist, never cool.

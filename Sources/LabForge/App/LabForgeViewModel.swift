@@ -184,6 +184,22 @@ final class LabForgeViewModel {
     private(set) var pendingSystemFocusCleanupOffShortcut: String?
     private(set) var systemFocusLastError: String?
 
+    // MARK: Shared-folder (iCloud Drive) sync
+
+    /// Mutated only by `LabForgeViewModel+Sync.swift`.
+    var isSyncEnabled = false
+    /// Display path, e.g. `iCloud 云盘 / LabForge`. Mutated only by `LabForgeViewModel+Sync.swift`.
+    var syncFolderPath = ""
+    var syncFolderURL: URL?
+    var syncStatus: FolderSyncStatus = .disabled
+    var syncPeers: [SyncPeerInfo] = []
+    var lastSyncedAt: Date?
+    var syncPendingDownloads = 0
+    var syncSkippedCorruptFiles = 0
+    var syncLastError: String?
+    var isICloudDriveAvailable = false
+    var localDeviceName = ""
+
     // MARK: Non-observed internals
 
     @ObservationIgnored let store: LabPersistenceStore
@@ -234,6 +250,20 @@ final class LabForgeViewModel {
     @ObservationIgnored private var systemFocusRequestedOn = false
     /// Exact OFF shortcut paired when LabForge turned Focus on (persisted so settings edits/overwrites never lose it).
     @ObservationIgnored private var claimedFocusOffShortcutName: String?
+    @ObservationIgnored let syncEngine: SharedFolderSyncEngine
+    @ObservationIgnored let folderSyncService = FolderSyncService()
+    /// Local sync bookkeeping (`sync-state.json`). Mutated only by `LabForgeViewModel+Sync.swift`.
+    @ObservationIgnored var syncState = SyncState()
+    /// Last `LabStoreData` written to `records.json`; every local write records its diff against it.
+    @ObservationIgnored var lastSyncedBaselineData = LabStoreData()
+    /// Bumped on every local write, so an in-flight sync can tell it raced with an edit.
+    @ObservationIgnored var localEditGeneration: UInt64 = 0
+    /// Bumped whenever sync is enabled, switched to another folder, disabled, or shut down, so an
+    /// in-flight sync round from an older folder configuration can never commit or publish.
+    @ObservationIgnored var syncConfigGeneration: UInt64 = 0
+    @ObservationIgnored var syncTask: Task<Void, Never>?
+    @ObservationIgnored var debouncedSyncTask: Task<Void, Never>?
+    @ObservationIgnored var needsFollowUpSync = false
 
     var calendar: Calendar { .current }
 
@@ -241,6 +271,8 @@ final class LabForgeViewModel {
 
     init(store: LabPersistenceStore = LabPersistenceStore()) {
         self.store = store
+        let syncEngine = SharedFolderSyncEngine(persistenceStore: store)
+        self.syncEngine = syncEngine
         var startupMessage: ToastMessage?
         do {
             self.data = try store.load()
@@ -277,6 +309,8 @@ final class LabForgeViewModel {
         self.systemFocusRequestedOn = focusClaimed
         self.claimedFocusOffShortcutName = defaults.string(forKey: Self.systemFocusClaimedOffKey)
         self.pendingSystemFocusCleanupOffShortcut = defaults.string(forKey: Self.systemFocusPendingCleanupOffKey)
+        self.syncState = syncEngine.loadLocalSyncState()
+        self.lastSyncedBaselineData = data
 
         applyAppKitAppearance()
         installObservers()
@@ -288,6 +322,7 @@ final class LabForgeViewModel {
         refreshServiceStatuses()
         if data.settings.autoSystemFocusEnabled { refreshInstalledShortcuts() }
         if let startupMessage { show(startupMessage) }
+        configureFolderSyncAtLaunch()
     }
 
     /// Stops the ticker, flushes pending writes and removes observers. Called on app termination.
@@ -321,6 +356,7 @@ final class LabForgeViewModel {
         isQuickCaptureShortcutRegistered = false
         focusGuard.shutdown()
         panelController.shutdown()
+        shutdownFolderSync()
         if pendingSaveTask != nil {
             pendingSaveTask?.cancel()
             pendingSaveTask = nil
@@ -515,6 +551,7 @@ final class LabForgeViewModel {
                 self.refreshServiceStatuses()
                 self.refreshCalendarSync()
                 self.syncAllICSSubscriptions(userInitiated: false, onlyIfStale: true)
+                self.triggerFolderSync(reason: .activation)
                 if self.data.settings.autoSystemFocusEnabled || self.selectedTab == .settings {
                     self.refreshInstalledShortcuts()
                 }
@@ -1508,6 +1545,7 @@ final class LabForgeViewModel {
         awayMark = nil
         updateTicker()
         syncAllICSSubscriptions(userInitiated: false, onlyIfStale: true)
+        triggerFolderSync(reason: .wake)
     }
 
     /// Runs `RunawaySessionGuard` against the live session and applies its decision.
@@ -2515,7 +2553,66 @@ final class LabForgeViewModel {
             throw LabStoreError.ioFailure("原始数据文件受保护。请先备份并移走该文件，然后重新启动 LabForge。")
         }
         try store.save(candidate)
+        recordLocalSyncDiffIfNeeded(from: lastSyncedBaselineData, to: candidate)
     }
+
+    /// Persists data + sync state merged from other devices atomically before reconciling live focus /
+    /// rest / ticker / reminder / ICS state (never recorded as a local diff).
+    func applySyncedData(_ merged: LabStoreData, mergedState: SyncState, saveState: Bool) throws {
+        guard !writesBlocked else {
+            throw LabStoreError.ioFailure("原始数据文件受保护，暂停同步写入。")
+        }
+        let previousData = data
+        let previousState = syncState
+        try store.save(merged)
+        if saveState {
+            do {
+                try syncEngine.saveLocalSyncState(mergedState)
+            } catch {
+                // Roll back records.json so local data and sync state never drift apart.
+                try? store.save(previousData)
+                syncState = previousState
+                throw error
+            }
+        }
+        syncState = mergedState
+        lastSyncedBaselineData = merged
+        if previousData.activeSession.map(RunningSessionIdentity.init) != merged.activeSession.map(RunningSessionIdentity.init) {
+            // The running session was started, replaced or ended on another device.
+            pendingSleepRecovery = nil
+            awayMark = nil
+            focusCompletionPrompt = nil
+            restEnd = nil
+            isCurrentRestPowerNap = false
+        } else if previousData.activeSession?.plannedCountdownEnd != merged.activeSession?.plannedCountdownEnd {
+            focusCompletionPrompt = nil
+        }
+        if merged.activeSession != nil, restEnd != nil {
+            restEnd = nil
+            isCurrentRestPowerNap = false
+        }
+        if let stored = lastActive, stored.sessionID != merged.activeSession?.id { clearLastActive() }
+        data = merged
+        if merged.activeSession == nil {
+            nextCategory = merged.sessions.max { $0.startTime < $1.startTime }?.category ?? nextCategory
+        }
+        reconcileFocusState()
+        restartTicker()
+        if previousData.settings.icsSubscriptions != merged.settings.icsSubscriptions {
+            reloadICSSubscriptionsAfterRestore()
+        }
+        if SyncedSettingsSnapshot(from: previousData.settings) != SyncedSettingsSnapshot(from: merged.settings)
+            || previousData.manualEvents != merged.manualEvents {
+            syncShutdownReminder(showFeedback: false)
+            updateIdleClock()
+        }
+    }
+
+    /// `true` while text edits are waiting for the debounced write.
+    var hasPendingDebouncedSave: Bool { pendingSaveTask != nil }
+
+    /// `false` when the original `records.json` is protected and nothing may be written.
+    var canWriteRecords: Bool { !writesBlocked }
 
     /// Coalesces rapid text edits into one write shortly after typing pauses.
     func scheduleSave() {

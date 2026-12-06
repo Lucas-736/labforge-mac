@@ -15,3 +15,9 @@ dist/
 *~
 .vscode/
 .idea/
+
+# iOS (project generated on demand by XcodeGen; icon generated at build time)
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+iOS/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
